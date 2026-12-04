@@ -133,3 +133,33 @@ WARNING      | Netsim Wifi dns:///localhost:55924 is gone due to CANCELLED
 2026-12-03 17:47:22 [INFO ] Attached to emulator window 0xA0722 (pid 43864, class Qt653QWindowIcon)
 2026-12-03 17:47:25 [INFO ] Google TV is up
 2026-12-03 17:47:27 [INFO ] Display fill OK: 1920x1080
+2026-12-03 17:59:18 [WARN ] Emulator exited unexpectedly
+2026-12-03 17:59:18 [WARN ] Auto-restarting Google TV
+2026-12-03 17:59:21 [INFO ] TV: #3 'LG TV RVU' 1920x1080 at 5120,0
+2026-12-03 17:59:21 [INFO ] Launching emulator: -avd GoogleTV -port 5554 -gpu host -no-boot-anim -netdelay none -netspeed full -camera-back none -camera-front none
+2026-12-03 17:59:22 [ERROR] Emulator exited during launch. Tail of emulator.log:
+ERROR        | Failed to find EmulatedEglImage:343
+INFO         | Wait for emulator (pid 43864) 20 seconds to shutdown gracefully before kill;you can set environment variable ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL(in seconds) to change the default value (20 seconds)
+
+INFO         | Saving with gfxstream=1
+INFO         | GPU Vendor=[Google (NVIDIA Corporation)]
+INFO         | GPU Renderer=[Android Emulator OpenGL ES Translator (NVIDIA GeForce RTX 4090 Laptop GPU/PCIe/SSE2)]
+INFO         | GPU Version=[OpenGL ES 3.0 (4.5.0 NVIDIA 617.42)]
+INFO         | Saving snapshot 'default_boot' took 550 ms
+WARNING      | Emulator client has not yet been configured.. Call configure me first!
+pc_memory_init: above 4g size: 40000000
+C:/buildbot/src/googleplex-android/emu-37-3-release/hardware/google/gfxstream/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp:translator::gles2::glFinish:1692 error null ctx
+C:/buildbot/src/googleplex-android/emu-37-3-release/hardware/google/gfxstream/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp:translator::gles2::glFinish:1692 error null ctx
+C:/buildbot/src/googleplex-android/emu-37-3-release/hardware/google/gfxstream/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp:translator::gles2::glFinish:1692 error null ctx
+INFO         | removeAll
+WARNING      | Netsim Wifi dns:///localhost:53583 is gone due to CANCELLED
+
+2026-12-03 17:59:22 [ERROR] The emulator window never appeared. See logs\emulator.log.
+2026-12-03 18:00:07 [INFO ] ==== Google TV Host starting (AHK 2.0.30) ====
+2026-12-03 18:00:07 [INFO ] TV: #3 'LG TV RVU' 1920x1080 at 5120,0
+2026-12-03 18:00:07 [INFO ] Launching emulator: -avd GoogleTV -port 5554 -gpu host -no-boot-anim -netdelay none -netspeed full -camera-back none -camera-front none
+2026-12-03 18:00:09 [INFO ] Attached to emulator window 0x6730B64 (pid 46732, class Qt653QWindowIcon)
+2026-12-03 18:03:20 [INFO ] ==== Google TV Host starting (AHK 2.0.30) ====
+2026-12-03 18:03:20 [INFO ] TV: #3 'LG TV RVU' 1920x1080 at 5120,0
+2026-12-03 18:03:20 [INFO ] Launching emulator: -avd GoogleTV -port 5554 -gpu host -no-boot-anim -netdelay none -netspeed full -camera-back none -camera-front none
+2026-12-03 18:03:24 [INFO ] Attached to emulator window 0xD0526 (pid 41596, class Qt653QWindowIcon)
