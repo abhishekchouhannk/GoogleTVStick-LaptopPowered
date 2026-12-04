@@ -115,7 +115,7 @@ $settings = [ordered]@{
     'hw.trackBall'                     = 'no'
     # --- idle-CPU savers: no mic, GPS, sensors, cameras, battery, sdcard ---
     'hw.audioOutput'                   = 'yes'
-    'hw.audioInput'                    = 'no'
+    'hw.audioInput'                    = 'yes'
     'hw.gps'                           = 'no'
     'hw.accelerometer'                 = 'no'
     'hw.gyroscope'                     = 'no'

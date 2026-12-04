@@ -163,3 +163,74 @@ WARNING      | Netsim Wifi dns:///localhost:53583 is gone due to CANCELLED
 2026-12-03 18:03:20 [INFO ] TV: #3 'LG TV RVU' 1920x1080 at 5120,0
 2026-12-03 18:03:20 [INFO ] Launching emulator: -avd GoogleTV -port 5554 -gpu host -no-boot-anim -netdelay none -netspeed full -camera-back none -camera-front none
 2026-12-03 18:03:24 [INFO ] Attached to emulator window 0xD0526 (pid 41596, class Qt653QWindowIcon)
+2026-12-03 20:32:19 [INFO ] ==== Google TV Host starting (AHK 2.0.30) ====
+2026-12-03 20:32:19 [INFO ] Mode: tv
+2026-12-03 20:32:19 [INFO ] TV: #3 'LG TV RVU' 1920x1080 at 5120,0
+2026-12-03 20:32:19 [INFO ] Hid the Windows taskbar on the TV
+2026-12-03 20:32:19 [INFO ] Isolation ON (TV: LG TV RVU)
+2026-12-03 20:32:19 [INFO ] AVD config updated: hw.audioInput=yes (next boot is a one-time cold boot)
+2026-12-03 20:32:19 [INFO ] Launching emulator: -avd GoogleTV -port 5554 -gpu host -no-boot-anim -netdelay none -netspeed full -camera-back none -camera-front none
+2026-12-03 20:32:19 [ERROR] Emulator exited during launch. Tail of emulator.log:
+* daemon started successfully
+adb.exe: device offline'
+INFO         | Wait for emulator (pid 41596) 20 seconds to shutdown gracefully before kill;you can set environment variable ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL(in seconds) to change the default value (20 seconds)
+
+INFO         | Saving with gfxstream=1
+INFO         | GPU Vendor=[Google (NVIDIA Corporation)]
+INFO         | GPU Renderer=[Android Emulator OpenGL ES Translator (NVIDIA GeForce RTX 4090 Laptop GPU/PCIe/SSE2)]
+INFO         | GPU Version=[OpenGL ES 3.0 (4.5.0 NVIDIA 617.42)]
+INFO         | Saving snapshot 'default_boot' took 726 ms
+WARNING      | Emulator client has not yet been configured.. Call configure me first!
+INFO         | Wait for emulator (pid 41596) 20 seconds to shutdown gracefully before kill;you can set environment variable ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL(in seconds) to change the default value (20 seconds)
+
+pc_memory_init: above 4g size: 40000000
+INFO         | removeAll
+WARNING      | Netsim Wifi dns:///localhost:56673 is gone due to CANCELLED
+
+2026-12-03 20:32:19 [ERROR] The emulator window never appeared. See logs\emulator.log.
+2026-12-03 20:32:34 [INFO ] ==== Google TV Host starting (AHK 2.0.30) ====
+2026-12-03 20:32:34 [INFO ] Mode: tv
+2026-12-03 20:32:34 [INFO ] TV: #3 'LG TV RVU' 1920x1080 at 5120,0
+2026-12-03 20:32:34 [INFO ] Isolation ON (TV: LG TV RVU)
+2026-12-03 20:32:34 [INFO ] Launching emulator: -avd GoogleTV -port 5554 -gpu host -no-boot-anim -netdelay none -netspeed full -camera-back none -camera-front none
+2026-12-03 20:32:34 [ERROR] Emulator exited during launch. Tail of emulator.log:
+* daemon started successfully
+adb.exe: device offline'
+INFO         | Wait for emulator (pid 41596) 20 seconds to shutdown gracefully before kill;you can set environment variable ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL(in seconds) to change the default value (20 seconds)
+
+INFO         | Saving with gfxstream=1
+INFO         | GPU Vendor=[Google (NVIDIA Corporation)]
+INFO         | GPU Renderer=[Android Emulator OpenGL ES Translator (NVIDIA GeForce RTX 4090 Laptop GPU/PCIe/SSE2)]
+INFO         | GPU Version=[OpenGL ES 3.0 (4.5.0 NVIDIA 617.42)]
+INFO         | Saving snapshot 'default_boot' took 726 ms
+WARNING      | Emulator client has not yet been configured.. Call configure me first!
+INFO         | Wait for emulator (pid 41596) 20 seconds to shutdown gracefully before kill;you can set environment variable ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL(in seconds) to change the default value (20 seconds)
+
+pc_memory_init: above 4g size: 40000000
+INFO         | removeAll
+WARNING      | Netsim Wifi dns:///localhost:56673 is gone due to CANCELLED
+
+2026-12-03 20:32:34 [ERROR] The emulator window never appeared. See logs\emulator.log.
+2026-12-03 20:33:09 [INFO ] ==== Google TV Host starting (AHK 2.0.30) ====
+2026-12-03 20:33:09 [INFO ] Mode: tv
+2026-12-03 20:33:09 [INFO ] TV: #3 'LG TV RVU' 1920x1080 at 5120,0
+2026-12-03 20:33:09 [INFO ] Isolation ON (TV: LG TV RVU)
+2026-12-03 20:33:09 [INFO ] Launching emulator: -avd GoogleTV -port 5554 -gpu host -no-boot-anim -netdelay none -netspeed full -camera-back none -camera-front none
+2026-12-03 20:33:09 [ERROR] Emulator exited during launch. Tail of emulator.log:
+* daemon started successfully
+adb.exe: device offline'
+INFO         | Wait for emulator (pid 41596) 20 seconds to shutdown gracefully before kill;you can set environment variable ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL(in seconds) to change the default value (20 seconds)
+
+INFO         | Saving with gfxstream=1
+INFO         | GPU Vendor=[Google (NVIDIA Corporation)]
+INFO         | GPU Renderer=[Android Emulator OpenGL ES Translator (NVIDIA GeForce RTX 4090 Laptop GPU/PCIe/SSE2)]
+INFO         | GPU Version=[OpenGL ES 3.0 (4.5.0 NVIDIA 617.42)]
+INFO         | Saving snapshot 'default_boot' took 726 ms
+WARNING      | Emulator client has not yet been configured.. Call configure me first!
+INFO         | Wait for emulator (pid 41596) 20 seconds to shutdown gracefully before kill;you can set environment variable ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL(in seconds) to change the default value (20 seconds)
+
+pc_memory_init: above 4g size: 40000000
+INFO         | removeAll
+WARNING      | Netsim Wifi dns:///localhost:56673 is gone due to CANCELLED
+
+2026-12-03 20:33:09 [ERROR] The emulator window never appeared. See logs\emulator.log.

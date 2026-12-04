@@ -8,10 +8,13 @@ Persistent
 #Include %A_ScriptDir%\lib\Sdk.ahk
 #Include %A_ScriptDir%\lib\Monitors.ahk
 #Include %A_ScriptDir%\lib\Loader.ahk
+#Include %A_ScriptDir%\lib\Audio.ahk
+#Include %A_ScriptDir%\lib\AudioRouting.ahk
 #Include %A_ScriptDir%\lib\Emulator.ahk
+#Include %A_ScriptDir%\lib\Isolation.ahk
 #Include %A_ScriptDir%\lib\App.ahk
 
-W32.DpiAware()          ; work in physical pixels on every monitor
+W32.DpiAware()          ; physical pixels on every monitor
 Logger.Init()
 try {
     Sdk.Init()
@@ -22,5 +25,5 @@ try {
     ExitApp(1)
 }
 App.Init()
-if Config.Bool("General", "AutoStart", true)
+if (App.Mode = "tv" && Config.Bool("General", "AutoStart", true))
     SetTimer(() => App.Start(), -50)

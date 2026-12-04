@@ -1,19 +1,23 @@
-; Everything that touches the emulator process / windows.
+; lib\Emulator.ahk - emulator process + window management
 class Emulator {
     static Avd := "GoogleTV"
     static Port := 5554
     static Serial := "emulator-5554"
-    static Main := 0             ; HWND of the emulator's display window
-    static Pid := 0              ; owner PID (qemu-system-x86_64.exe)
-    static Mon := ""             ; target monitor (Monitors.FindTv)
-    static State := "stopped"    ; stopped | starting | running | stopping
-    static OnExited := ""        ; callback, fired on *unexpected* exit (set by App)
+    static Main := 0
+    static Pid := 0
+    static Mon := ""
+    static State := "stopped"          ; stopped | starting | running | stopping
+    static OnExited := ""              ; callback (App) on unexpected exit
+    static Detached := true            ; no taskbar button / Alt+Tab, shown on all virtual desktops
+    static Activatable := false        ; true only while the focus hotkey gave the TV the keyboard
 
     static _launcherPid := 0
-    static _hook := 0
+    static _hooks := []
     static _hookCb := 0
     static _watchFn := ""
     static _sweepFn := ""
+    static _snapFn := ""
+    static _restoreFn := ""
     static _moved := Map()
     static _fixCount := 0
     static _fixSince := 0
@@ -29,14 +33,55 @@ class Emulator {
         this.Serial := "emulator-" this.Port
         this._watchFn := ObjBindMethod(this, "_Watchdog")
         this._sweepFn := ObjBindMethod(this, "SweepAux")
+        this._snapFn := ObjBindMethod(this, "Snap")
+        this._restoreFn := ObjBindMethod(this, "_RestoreFromMinimize")
         if !DirExist(Sdk.AvdDir(this.Avd))
             throw Error("AVD '" this.Avd "' not found in " Sdk.AvdHome "`nRun setup\Setup-GoogleTV-AVD.ps1 first.")
     }
 
     ; ================= lifecycle =================
+    ; Enforces [AvdConfig] keys in the AVD's config.ini (only when something differs).
+    static EnsureAvdConfig() {
+        sec := ""
+        try sec := IniRead(Config.Path, "AvdConfig")
+        if (sec = "")
+            return
+        f := Sdk.AvdDir(this.Avd) "\config.ini"
+        if !FileExist(f)
+            return
+        txt := FileRead(f)
+        changed := []
+        for line in StrSplit(sec, "`n", "`r") {
+            if !RegExMatch(line, "^\s*([^;=\s][^=]*?)\s*=\s*(.*?)\s*$", &m)
+                continue
+            k := m[1], v := m[2]
+            re := "m)^\Q" k "\E\s*=([^\r\n]*)"
+            if RegExMatch(txt, re, &cur) {
+                if (Trim(cur[1]) == v)
+                    continue
+                txt := RegExReplace(txt, re, k "=" v)
+            } else {
+                txt := RTrim(txt, "`r`n") "`n" k "=" v "`n"
+            }
+            changed.Push(k "=" v)
+        }
+        if !changed.Length
+            return
+        try {
+            FileCopy(f, f ".bak", true)
+            fo := FileOpen(f, "w", "UTF-8-RAW"), fo.Write(txt), fo.Close()
+            s := ""
+            for c in changed
+                s .= c " "
+            Logger.Info("AVD config updated: " s "(next boot is a one-time cold boot)")
+        } catch as e {
+            Logger.Warn("Could not update AVD config: " e.Message)
+        }
+    }
+
     static Launch() {
+        this.EnsureAvdConfig()
         if Config.Bool("Emulator", "DisableQtDpiScaling", true) {
-            ; keep the emulator in 1:1 physical pixels (prevents the "zoomed in" look)
             EnvSet("QT_ENABLE_HIGHDPI_SCALING", "0")
             EnvSet("QT_AUTO_SCREEN_SCALE_FACTOR", "0")
             EnvSet("QT_SCALE_FACTOR", "1")
@@ -55,7 +100,6 @@ class Emulator {
         this._launcherPid := pid
     }
 
-    ; Make the window spawn on the TV (behind the loader) instead of flashing on the laptop.
     static PrePosition(mon) {
         f := Sdk.AvdDir(this.Avd) "\emulator-user.ini"
         try {
@@ -107,6 +151,7 @@ class Emulator {
         this._fillWarned := false
         Logger.Info(Format("Attached to emulator window 0x{:X} (pid {}, class {})", hwnd, this.Pid, W32.ClassName(hwnd)))
         this._InstallHook()
+        this._TuneProcess(this.Pid)
         if !W32.IsVisible(hwnd)
             W32.ShowWin(hwnd, 8)                        ; SW_SHOWNA
         this.Snap()
@@ -130,7 +175,7 @@ class Emulator {
     static PostBoot() {
         keys := "224"                                   ; KEYCODE_WAKEUP
         if Config.Bool("Emulator", "GoHomeOnStart", true)
-            keys .= " 3"                                ; KEYCODE_HOME -> behaves like a fresh stick boot
+            keys .= " 3"                                ; KEYCODE_HOME
         this.Shell("input keyevent " keys, 10000)
     }
 
@@ -166,37 +211,38 @@ class Emulator {
     }
 
     ; ================= window shaping =================
-    static Snap() {
+    static Snap(*) {
         h := this.Main, m := this.Mon
         if !W32.IsWindow(h) || !IsObject(m)
             return false
         W32.DpiAware()
         if W32.IsIconic(h)
-            W32.ShowWin(h, 9)                           ; SW_RESTORE
+            W32.ShowWin(h, 4)                           ; SW_SHOWNOACTIVATE
         st := W32.GetStyle(h)
         if (st & 0x01000000)                            ; WS_MAXIMIZE
             W32.ShowWin(h, 9), st := W32.GetStyle(h)
         ; strip WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
         newSt := st & ~(0x00C00000 | 0x00040000 | 0x00080000 | 0x00020000 | 0x00010000)
-        ex := W32.GetExStyle(h)
-        ; strip WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE
-        newEx := ex & ~(0x00000001 | 0x00000100 | 0x00000200 | 0x00020000)
         if (newSt != st)
             W32.SetStyle(h, newSt)
-        if (newEx != ex)
-            W32.SetExStyle(h, newEx)
-        ; while booting: NOT topmost (stays under the loader). once revealed: topmost.
+        this._ApplyExStyle(h)
         after := (this.State = "running" && this.KeepOnTop) ? W32.HWND_TOPMOST : W32.HWND_NOTOPMOST
         W32.SetPos(h, after, m.Left, m.Top, m.Width, m.Height, 0x0010 | 0x0020 | 0x0040) ; NOACTIVATE|FRAMECHANGED|SHOWWINDOW
         W32.NoRoundCorners(h)
         return true
     }
 
+    static SetActivatable(on) {
+        this.Activatable := on
+        if W32.IsWindow(this.Main)
+            this._ApplyExStyle(this.Main)
+    }
+
     static Focus() {
         try WinActivate(this.Main)
     }
 
-    static SweepAux() {
+    static SweepAux(*) {
         if !this.Pid
             return
         for h in this._ProcessWindows()
@@ -204,7 +250,6 @@ class Emulator {
                 this._HandleAux(h)
     }
 
-    ; Confirms the GL render surface really covers the TV (catches letterbox / zoom).
     static VerifyFill() {
         if (this.State != "running") || !W32.IsWindow(this.Main)
             return
@@ -251,7 +296,7 @@ class Emulator {
         if (this.State != "starting" && this.State != "running")
             return
         if !W32.IsWindow(this.Main) {
-            if (h := this.FindMain()) {                 ; Qt re-created its native window
+            if (h := this.FindMain()) {
                 Logger.Info("Emulator window re-created; re-attaching")
                 return this.Attach(h)
             }
@@ -263,6 +308,7 @@ class Emulator {
                 this.OnExited.Call()
             return
         }
+        this._ApplyExStyle(this.Main)                   ; Qt may reset styles; keep them ours
         this.SweepAux()
         if (this.State = "starting") {
             if !this._GeometryOk() || (W32.GetExStyle(this.Main) & 0x8)
@@ -280,7 +326,7 @@ class Emulator {
                 Logger.Warn("Emulator keeps resizing itself; pausing re-snap for 60 s (check TV scale / taskbar on TV).")
             }
         } else if (this.KeepOnTop && !(W32.GetExStyle(this.Main) & 0x8)) {
-            this.Snap()                                 ; something knocked it off topmost
+            this.Snap()
         }
     }
 
@@ -291,16 +337,51 @@ class Emulator {
             && Abs(r.R - m.Right) <= 1 && Abs(r.B - m.Bottom) <= 1
     }
 
+    ; Extended styles that make the TV window "not part of Windows":
+    ;   TOOLWINDOW  : no taskbar button, not in Alt+Tab/Task View, visible on every virtual desktop
+    ;   NOACTIVATE  : Windows never hands it focus (only the focus hotkey does)
+    ;   LAYERED     : always DWM-composited -> no independent-flip promotion -> no tearing
+    static _ApplyExStyle(h) {
+        ex := W32.GetExStyle(h)
+        want := ex & ~(0x00000001 | 0x00000100 | 0x00000200 | 0x00020000)
+        if this.Detached
+            want := (want | 0x00000080) & ~0x00040000
+        want := this.Activatable ? (want & ~0x08000000) : (want | 0x08000000)
+        want := Config.Bool("Display", "ForceDwmComposition", true) ? (want | 0x00080000) : (want & ~0x00080000)
+        if (want = ex)
+            return
+        W32.SetExStyle(h, want)
+        if (want & 0x00080000)
+            W32.SetLayeredOpaque(h)
+        if ((want & 0x80) && !(ex & 0x80))
+            this._DeleteTaskbarTab(h)
+        Logger.Info(Format("Emulator ex-style 0x{:X} -> 0x{:X}", ex, want))
+    }
+
+    static _DeleteTaskbarTab(h) {
+        try {
+            tb := ComObject("{56FDF344-FD6D-11d0-958A-006097C9A090}", "{56FDF342-FD6D-11d0-958A-006097C9A090}")
+            ComCall(3, tb)                  ; HrInit
+            ComCall(5, tb, "ptr", h)        ; DeleteTab
+        }
+    }
+
+    static _RestoreFromMinimize(*) {
+        if W32.IsWindow(this.Main) && W32.IsIconic(this.Main) {
+            W32.ShowWin(this.Main, 4)                   ; restore without activating
+            Logger.Info("Emulator was minimized (Win+D / Win+M?) - restored")
+        }
+        this.Snap()
+    }
+
     static _HandleAux(h) {
         if (h = this.Main) || !W32.IsWindow(h) || !W32.IsVisible(h)
             return
-        if (W32.GetExStyle(h) & 0x80) {                 ; WS_EX_TOOLWINDOW: side toolbar, extended controls, tooltips
+        if (W32.GetExStyle(h) & 0x80) {                 ; side toolbar, extended controls, tooltips
             if (this.HideChrome && this.State != "stopping")
-                W32.ShowWin(h, 0)                       ; SW_HIDE
+                W32.ShowWin(h, 0)
             return
         }
-        ; Anything else is a dialog (errors, "save state?"...). Keep it OFF the TV:
-        ; move it once to the laptop's primary screen so it can be answered there.
         if this._moved.Has(h)
             return
         this._moved[h] := true
@@ -318,21 +399,45 @@ class Emulator {
             return
         if !this._hookCb
             this._hookCb := CallbackCreate(ObjBindMethod(this, "_OnWinEvent"), , 7)
-        ; EVENT_OBJECT_SHOW for the emulator process only -> hide chrome the instant it appears
-        this._hook := DllCall("SetWinEventHook", "uint", 0x8002, "uint", 0x8002, "ptr", 0
-            , "ptr", this._hookCb, "uint", this.Pid, "uint", 0, "uint", 0, "ptr")
+        for ev in [0x8002, 0x0016]                      ; OBJECT_SHOW, SYSTEM_MINIMIZESTART (emulator process only)
+            this._hooks.Push(DllCall("SetWinEventHook", "uint", ev, "uint", ev, "ptr", 0
+                , "ptr", this._hookCb, "uint", this.Pid, "uint", 0, "uint", 0, "ptr"))
     }
     static _RemoveHook() {
-        if this._hook
-            DllCall("UnhookWinEvent", "ptr", this._hook), this._hook := 0
+        for h in this._hooks
+            DllCall("UnhookWinEvent", "ptr", h)
+        this._hooks := []
     }
     static _OnWinEvent(hHook, event, hwnd, idObject, idChild, idThread, time) {
-        if (idObject != 0 || idChild != 0 || !hwnd || hwnd = this.Main)
+        if (idObject != 0 || idChild != 0 || !hwnd)
             return
-        if (W32.Root(hwnd) != hwnd)
+        if (event = 0x0016) {
+            if (hwnd = this.Main && this.State = "running")
+                SetTimer(this._restoreFn, -60)
+            return
+        }
+        if (hwnd = this.Main || W32.Root(hwnd) != hwnd)
             return
         this._HandleAux(hwnd)
-        SetTimer(this._sweepFn, -150)                   ; Qt sometimes re-shows/moves right after
+        SetTimer(this._sweepFn, -150)
+    }
+
+    static _TuneProcess(pid) {
+        if Config.Bool("Performance", "DisablePowerThrottling", true) {
+            h := DllCall("OpenProcess", "uint", 0x0200, "int", 0, "uint", pid, "ptr")   ; PROCESS_SET_INFORMATION
+            if h {
+                st := Buffer(12, 0)
+                NumPut("uint", 1, st, 0)                ; Version
+                NumPut("uint", 1, st, 4)                ; ControlMask = EXECUTION_SPEED
+                NumPut("uint", 0, st, 8)                ; StateMask   = 0 -> never throttle
+                ok := DllCall("SetProcessInformation", "ptr", h, "int", 4, "ptr", st, "uint", 12)
+                DllCall("CloseHandle", "ptr", h)
+                Logger.Info("Power throttling (EcoQoS) disabled for emulator: " (ok ? "ok" : "failed"))
+            }
+        }
+        pri := Trim(Config.Get("Performance", "Priority", "AboveNormal"))
+        if (pri != "")
+            try ProcessSetPriority(pri, pid)
     }
 
     static _ProcessWindows() {
@@ -349,7 +454,7 @@ class Emulator {
         found := 0
         try {
             for h in WinGetControlsHwnd(this.Main)
-                if (W32.ClassName(h) = "subWin") {     ; emugl native GL sub-window
+                if (W32.ClassName(h) = "subWin") {
                     found := h
                     break
                 }
@@ -370,6 +475,7 @@ class Emulator {
         SetTimer(this._watchFn, 0)
         this._RemoveHook()
         this.Main := 0, this.Pid := 0
+        this.Activatable := false
         this.State := "stopped"
         return result
     }
