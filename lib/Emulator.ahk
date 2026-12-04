@@ -1,13 +1,13 @@
-; Everything that touches the emulator process / windows.
 class Emulator {
     static Avd := "GoogleTV"
     static Port := 5554
     static Serial := "emulator-5554"
-    static Main := 0             ; HWND of the emulator's display window
-    static Pid := 0              ; owner PID (qemu-system-x86_64.exe)
-    static Mon := ""             ; target monitor (Monitors.FindTv)
-    static State := "stopped"    ; stopped | starting | running | stopping
-    static OnExited := ""        ; callback, fired on *unexpected* exit (set by App)
+    static Main := 0
+    static Pid := 0
+    static Mon := ""
+    static State := "stopped"          ; stopped | starting | running | stopping
+    static OnExited := ""
+    static NextColdBoot := false
 
     static _launcherPid := 0
     static _hook := 0
@@ -21,6 +21,8 @@ class Emulator {
 
     static KeepOnTop => Config.Bool("Display", "KeepOnTop", true)
     static HideChrome => Config.Bool("Display", "HideEmulatorChrome", true)
+    static Composited => StrLower(Config.Get("Display", "FillMode", "exact")) = "composited"
+    static Tol => this.Composited ? 4 : 1
     static TitleRegex => "^Android Emulator - \Q" this.Avd "\E:" this.Port "\b"
 
     static Init() {
@@ -33,10 +35,18 @@ class Emulator {
             throw Error("AVD '" this.Avd "' not found in " Sdk.AvdHome "`nRun setup\Setup-GoogleTV-AVD.ps1 first.")
     }
 
+    ; The rectangle the emulator window should occupy.
+    ; composited: 2x1 px smaller -> not "exactly fullscreen" -> DWM composes it (v-synced).
+    static TargetRect() {
+        m := this.Mon
+        if this.Composited
+            return {Left: m.Left, Top: m.Top, Width: m.Width - 2, Height: m.Height - 1}
+        return {Left: m.Left, Top: m.Top, Width: m.Width, Height: m.Height}
+    }
+
     ; ================= lifecycle =================
     static Launch() {
         if Config.Bool("Emulator", "DisableQtDpiScaling", true) {
-            ; keep the emulator in 1:1 physical pixels (prevents the "zoomed in" look)
             EnvSet("QT_ENABLE_HIGHDPI_SCALING", "0")
             EnvSet("QT_AUTO_SCREEN_SCALE_FACTOR", "0")
             EnvSet("QT_SCALE_FACTOR", "1")
@@ -45,8 +55,9 @@ class Emulator {
             . " -gpu " Config.Get("Emulator", "GpuMode", "host")
             . " -no-boot-anim -netdelay none -netspeed full"
             . " -camera-back none -camera-front none"
-        if Config.Bool("Emulator", "ForceColdBoot", false)
+        if (Config.Bool("Emulator", "ForceColdBoot", false) || this.NextColdBoot)
             args .= " -no-snapshot-load"
+        this.NextColdBoot := false
         if ((extra := Trim(Config.Get("Emulator", "ExtraArgs", ""))) != "")
             args .= " " extra
         logFile := Logger.Dir "\emulator.log"
@@ -55,7 +66,6 @@ class Emulator {
         this._launcherPid := pid
     }
 
-    ; Make the window spawn on the TV (behind the loader) instead of flashing on the laptop.
     static PrePosition(mon) {
         f := Sdk.AvdDir(this.Avd) "\emulator-user.ini"
         try {
@@ -105,10 +115,10 @@ class Emulator {
         this.Pid := W32.Pid(hwnd)
         this._moved := Map()
         this._fillWarned := false
-        Logger.Info(Format("Attached to emulator window 0x{:X} (pid {}, class {})", hwnd, this.Pid, W32.ClassName(hwnd)))
+        Logger.Info(Format("Attached to emulator window 0x{:X} (pid {})", hwnd, this.Pid))
         this._InstallHook()
         if !W32.IsVisible(hwnd)
-            W32.ShowWin(hwnd, 8)                        ; SW_SHOWNA
+            W32.ShowWin(hwnd, 8)
         this.Snap()
         this.SweepAux()
         SetTimer(this._watchFn, 1000)
@@ -130,26 +140,41 @@ class Emulator {
     static PostBoot() {
         keys := "224"                                   ; KEYCODE_WAKEUP
         if Config.Bool("Emulator", "GoHomeOnStart", true)
-            keys .= " 3"                                ; KEYCODE_HOME -> behaves like a fresh stick boot
+            keys .= " 3"                                ; KEYCODE_HOME
         this.Shell("input keyevent " keys, 10000)
+        this.EnsureGuestVolume()
     }
+
+    ; Android media volume -> max, so the TV's own volume is the only volume control.
+    static EnsureGuestVolume() {
+        if !Config.Bool("Audio", "GuestVolumeMax", true)
+            return
+        info := this.Shell("cmd media_session volume --stream 3 --get", 10000)
+        max := 15
+        if RegExMatch(info, "range \[\d+\.\.(\d+)\]", &m)
+            max := Integer(m[1])
+        this.Shell("cmd media_session volume --stream 3 --set " max, 10000)
+        Logger.Info("Guest media volume -> " max " (" info ")")
+    }
+
+    static SaveSnapshot() => this.Console("avd snapshot save default_boot", 120000)
 
     static Shutdown(timeoutSec := 90) {
         if !this.IsAlive()
             return this._Cleanup(true)
         this.State := "stopping"
         SetTimer(this._watchFn, 0)
-        Logger.Info("Graceful shutdown: closing emulator window (saves Quick Boot snapshot)")
-        this.Shell("input keyevent 127", 5000)          ; KEYCODE_MEDIA_PAUSE
+        Logger.Info("Graceful shutdown: WM_CLOSE (saves Quick Boot snapshot)")
+        this.Shell("input keyevent 127", 5000)          ; MEDIA_PAUSE
         if W32.IsWindow(this.Main)
-            W32.Post(this.Main, 0x0010)                 ; WM_CLOSE == clicking the emulator's X
+            W32.Post(this.Main, 0x0010)
         if this._WaitExit(timeoutSec)
             return this._Cleanup(true)
-        Logger.Warn("Window close timed out; sending 'adb emu kill'")
+        Logger.Warn("Window close timed out; 'adb emu kill'")
         this.Console("kill", 15000)
         if this._WaitExit(30)
             return this._Cleanup(true)
-        Logger.Error("Emulator still running; force-terminating (next start will cold-boot)")
+        Logger.Error("Force-terminating emulator (next start will cold-boot)")
         try ProcessClose(this.Pid)
         this._WaitExit(10)
         return this._Cleanup(false)
@@ -167,33 +192,34 @@ class Emulator {
 
     ; ================= window shaping =================
     static Snap() {
-        h := this.Main, m := this.Mon
-        if !W32.IsWindow(h) || !IsObject(m)
+        h := this.Main
+        if !W32.IsWindow(h) || !IsObject(this.Mon)
             return false
         W32.DpiAware()
+        t := this.TargetRect()
         if W32.IsIconic(h)
-            W32.ShowWin(h, 9)                           ; SW_RESTORE
+            W32.ShowWin(h, 9)
         st := W32.GetStyle(h)
-        if (st & 0x01000000)                            ; WS_MAXIMIZE
+        if (st & 0x01000000)
             W32.ShowWin(h, 9), st := W32.GetStyle(h)
-        ; strip WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
         newSt := st & ~(0x00C00000 | 0x00040000 | 0x00080000 | 0x00020000 | 0x00010000)
         ex := W32.GetExStyle(h)
-        ; strip WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE
         newEx := ex & ~(0x00000001 | 0x00000100 | 0x00000200 | 0x00020000)
         if (newSt != st)
             W32.SetStyle(h, newSt)
         if (newEx != ex)
             W32.SetExStyle(h, newEx)
-        ; while booting: NOT topmost (stays under the loader). once revealed: topmost.
         after := (this.State = "running" && this.KeepOnTop) ? W32.HWND_TOPMOST : W32.HWND_NOTOPMOST
-        W32.SetPos(h, after, m.Left, m.Top, m.Width, m.Height, 0x0010 | 0x0020 | 0x0040) ; NOACTIVATE|FRAMECHANGED|SHOWWINDOW
+        W32.SetPos(h, after, t.Left, t.Top, t.Width, t.Height, 0x0010 | 0x0020 | 0x0040)
         W32.NoRoundCorners(h)
         return true
     }
 
     static Focus() {
+        if !W32.IsWindow(this.Main)
+            return false
         try WinActivate(this.Main)
+        return DllCall("GetForegroundWindow", "ptr") = this.Main
     }
 
     static SweepAux() {
@@ -204,26 +230,25 @@ class Emulator {
                 this._HandleAux(h)
     }
 
-    ; Confirms the GL render surface really covers the TV (catches letterbox / zoom).
     static VerifyFill() {
         if (this.State != "running") || !W32.IsWindow(this.Main)
             return
-        m := this.Mon
+        t := this.TargetRect(), tol := this.Tol + 1
         if !(sub := this._RenderChild()) {
-            Logger.Info("Render surface (class 'subWin') not found - fill check skipped")
+            Logger.Info("Render surface 'subWin' not found - fill check skipped")
             return
         }
         c := W32.Rect(sub)
         cw := c.R - c.L, ch := c.B - c.T
-        if (Abs(cw - m.Width) <= 2 && Abs(ch - m.Height) <= 2 && Abs(c.L - m.Left) <= 2 && Abs(c.T - m.Top) <= 2) {
-            Logger.Info(Format("Display fill OK: {}x{}", cw, ch))
+        if (Abs(cw - t.Width) <= tol && Abs(ch - t.Height) <= tol && Abs(c.L - t.Left) <= tol && Abs(c.T - t.Top) <= tol) {
+            Logger.Info(Format("Display fill OK: {}x{} ({})", cw, ch, this.Composited ? "composited" : "exact"))
             return true
         }
-        hint := (cw < m.Width || ch < m.Height)
-            ? "Letterboxed: use a 16:9 TV mode (not 4096x2160), 100% scale, no taskbar on the TV."
-            : "Oversized/zoomed: set the TV to 100% scale in Windows display settings."
-        Logger.Warn(Format("Render surface {}x{} at ({},{}) vs TV {}x{} at ({},{}). {}"
-            , cw, ch, c.L, c.T, m.Width, m.Height, m.Left, m.Top, hint))
+        hint := (cw < t.Width || ch < t.Height)
+            ? "Letterboxed: 16:9 TV mode (not 4096x2160), 100% scale, no taskbar on the TV."
+            : "Oversized/zoomed: set the TV to 100% scale."
+        Logger.Warn(Format("Render surface {}x{} at ({},{}) vs target {}x{} at ({},{}). {}"
+            , cw, ch, c.L, c.T, t.Width, t.Height, t.Left, t.Top, hint))
         if !this._fillWarned {
             this._fillWarned := true
             try TrayTip("Google TV isn't filling the TV exactly - see logs\host.log", "Google TV Host", "Icon!")
@@ -234,7 +259,6 @@ class Emulator {
     ; ================= adb =================
     static Shell(cmd, timeoutMs := 15000) => Sdk.RunCapture('"' Sdk.AdbExe '" -s ' this.Serial ' shell ' cmd, timeoutMs)
     static Console(cmd, timeoutMs := 15000) => Sdk.RunCapture('"' Sdk.AdbExe '" -s ' this.Serial ' emu ' cmd, timeoutMs)
-
     static LogTail(n := 15) {
         try {
             lines := StrSplit(RTrim(FileRead(Logger.Dir "\emulator.log"), "`r`n"), "`n", "`r")
@@ -251,7 +275,7 @@ class Emulator {
         if (this.State != "starting" && this.State != "running")
             return
         if !W32.IsWindow(this.Main) {
-            if (h := this.FindMain()) {                 ; Qt re-created its native window
+            if (h := this.FindMain()) {
                 Logger.Info("Emulator window re-created; re-attaching")
                 return this.Attach(h)
             }
@@ -277,35 +301,33 @@ class Emulator {
                 Logger.Info("Emulator window drifted; re-snapping")
                 this.Snap()
             } else if (this._fixCount = 6) {
-                Logger.Warn("Emulator keeps resizing itself; pausing re-snap for 60 s (check TV scale / taskbar on TV).")
+                Logger.Warn("Emulator keeps resizing itself; pausing re-snap for 60 s.")
             }
         } else if (this.KeepOnTop && !(W32.GetExStyle(this.Main) & 0x8)) {
-            this.Snap()                                 ; something knocked it off topmost
+            this.Snap()
         }
     }
 
     static _GeometryOk() {
-        r := W32.Rect(this.Main), m := this.Mon
+        r := W32.Rect(this.Main), t := this.TargetRect(), tol := this.Tol
         return !W32.IsIconic(this.Main) && W32.IsVisible(this.Main)
-            && Abs(r.L - m.Left) <= 1 && Abs(r.T - m.Top) <= 1
-            && Abs(r.R - m.Right) <= 1 && Abs(r.B - m.Bottom) <= 1
+            && Abs(r.L - t.Left) <= tol && Abs(r.T - t.Top) <= tol
+            && Abs((r.R - r.L) - t.Width) <= tol && Abs((r.B - r.T) - t.Height) <= tol
     }
 
     static _HandleAux(h) {
         if (h = this.Main) || !W32.IsWindow(h) || !W32.IsVisible(h)
             return
-        if (W32.GetExStyle(h) & 0x80) {                 ; WS_EX_TOOLWINDOW: side toolbar, extended controls, tooltips
+        if (W32.GetExStyle(h) & 0x80) {
             if (this.HideChrome && this.State != "stopping")
-                W32.ShowWin(h, 0)                       ; SW_HIDE
+                W32.ShowWin(h, 0)
             return
         }
-        ; Anything else is a dialog (errors, "save state?"...). Keep it OFF the TV:
-        ; move it once to the laptop's primary screen so it can be answered there.
         if this._moved.Has(h)
             return
         this._moved[h] := true
         title := W32.Title(h)
-        Logger.Warn("Emulator dialog '" title "' (" W32.ClassName(h) ") moved to primary display")
+        Logger.Warn("Emulator dialog '" title "' moved to the laptop display")
         MonitorGetWorkArea(MonitorGetPrimary(), &l, &t, &r, &b)
         rc := W32.Rect(h), w := rc.R - rc.L, hh := rc.B - rc.T
         W32.SetPos(h, W32.HWND_TOPMOST, l + (r - l - w) // 2, t + (b - t - hh) // 2, 0, 0, 0x0001 | 0x0010)
@@ -318,7 +340,6 @@ class Emulator {
             return
         if !this._hookCb
             this._hookCb := CallbackCreate(ObjBindMethod(this, "_OnWinEvent"), , 7)
-        ; EVENT_OBJECT_SHOW for the emulator process only -> hide chrome the instant it appears
         this._hook := DllCall("SetWinEventHook", "uint", 0x8002, "uint", 0x8002, "ptr", 0
             , "ptr", this._hookCb, "uint", this.Pid, "uint", 0, "uint", 0, "ptr")
     }
@@ -332,9 +353,8 @@ class Emulator {
         if (W32.Root(hwnd) != hwnd)
             return
         this._HandleAux(hwnd)
-        SetTimer(this._sweepFn, -150)                   ; Qt sometimes re-shows/moves right after
+        SetTimer(this._sweepFn, -150)
     }
-
     static _ProcessWindows() {
         old := A_DetectHiddenWindows
         A_DetectHiddenWindows := true
@@ -349,7 +369,7 @@ class Emulator {
         found := 0
         try {
             for h in WinGetControlsHwnd(this.Main)
-                if (W32.ClassName(h) = "subWin") {     ; emugl native GL sub-window
+                if (W32.ClassName(h) = "subWin") {
                     found := h
                     break
                 }

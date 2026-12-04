@@ -8,10 +8,12 @@ Persistent
 #Include %A_ScriptDir%\lib\Sdk.ahk
 #Include %A_ScriptDir%\lib\Monitors.ahk
 #Include %A_ScriptDir%\lib\Loader.ahk
+#Include %A_ScriptDir%\lib\Audio.ahk
 #Include %A_ScriptDir%\lib\Emulator.ahk
+#Include %A_ScriptDir%\lib\Guard.ahk
 #Include %A_ScriptDir%\lib\App.ahk
 
-W32.DpiAware()          ; work in physical pixels on every monitor
+W32.DpiAware()
 Logger.Init()
 try {
     Sdk.Init()
