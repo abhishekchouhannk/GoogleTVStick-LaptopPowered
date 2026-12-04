@@ -171,3 +171,21 @@ INFO         | AVD supportsNativeGLES=1, supportsGuestAngle=1
 INFO         | Guest Angle is still unstable for API > 35.
 INFO         | Created extended window in 180.049ms
 INFO         | Boot completed in 13784 ms
+INFO         | Increasing screen off timeout, logcat buffer size to 2M.
+ERROR        | Unable to connect to adb daemon on port: 5037
+WARNING      | adb command 'C:\Users\abhis\AppData\Local\Android\Sdk\platform-tools\adb.exe -s emulator-5554 shell settings put system screen_off_timeout 2147483647 ' failed: '* daemon not running; starting now at tcp:5037
+* daemon started successfully
+adb.exe: device offline'
+INFO         | Wait for emulator (pid 41596) 20 seconds to shutdown gracefully before kill;you can set environment variable ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL(in seconds) to change the default value (20 seconds)
+
+INFO         | Saving with gfxstream=1
+INFO         | GPU Vendor=[Google (NVIDIA Corporation)]
+INFO         | GPU Renderer=[Android Emulator OpenGL ES Translator (NVIDIA GeForce RTX 4090 Laptop GPU/PCIe/SSE2)]
+INFO         | GPU Version=[OpenGL ES 3.0 (4.5.0 NVIDIA 617.42)]
+INFO         | Saving snapshot 'default_boot' took 726 ms
+WARNING      | Emulator client has not yet been configured.. Call configure me first!
+INFO         | Wait for emulator (pid 41596) 20 seconds to shutdown gracefully before kill;you can set environment variable ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL(in seconds) to change the default value (20 seconds)
+
+pc_memory_init: above 4g size: 40000000
+INFO         | removeAll
+WARNING      | Netsim Wifi dns:///localhost:56673 is gone due to CANCELLED
