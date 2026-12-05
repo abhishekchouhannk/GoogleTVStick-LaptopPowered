@@ -1,4 +1,4 @@
-; lib\Emulator.ahk - emulator process + window management
+; lib\Emulator.ahk - emulator process + window management (Step 3: robust lifecycle)
 class Emulator {
     static Avd := "GoogleTV"
     static Port := 5554
@@ -7,9 +7,10 @@ class Emulator {
     static Pid := 0
     static Mon := ""
     static State := "stopped"          ; stopped | starting | running | stopping
-    static OnExited := ""              ; callback (App) on unexpected exit
-    static Detached := true            ; no taskbar button / Alt+Tab, shown on all virtual desktops
-    static Activatable := false        ; true only while the focus hotkey gave the TV the keyboard
+    static OnExited := ""
+    static Detached := true
+    static Activatable := false
+    static ColdBootNext := false       ; one-shot: next launch ignores the Quick Boot snapshot
 
     static _launcherPid := 0
     static _hooks := []
@@ -39,8 +40,75 @@ class Emulator {
             throw Error("AVD '" this.Avd "' not found in " Sdk.AvdHome "`nRun setup\Setup-GoogleTV-AVD.ps1 first.")
     }
 
+    ; ================= process tree (emulator.exe launcher, qemu, helpers) for THIS avd =================
+    static AvdProcesses() {
+        out := [], all := []
+        try {
+            wmi := ComObjGet("winmgmts:\\.\root\cimv2")
+            q := "SELECT ProcessId, ParentProcessId, Name, CommandLine FROM Win32_Process WHERE "
+               . "Name='emulator.exe' OR Name='qemu-system-x86_64.exe' OR Name='qemu-system-x86_64-headless.exe' "
+               . "OR Name='crashpad_handler.exe' OR Name='netsimd.exe' OR Name='emulator-check.exe'"
+            for p in wmi.ExecQuery(q) {
+                cmd := ""
+                try cmd := String(p.CommandLine)
+                all.Push({Pid: p.ProcessId, PPid: p.ParentProcessId, Cmd: cmd})
+            }
+        } catch as e {
+            Logger.Warn("WMI process query failed: " e.Message)
+            return out
+        }
+        re := "i)(^|\s)-avd\s+\Q" this.Avd "\E(\s|$)"
+        set := Map()
+        if this.Pid
+            set[this.Pid] := true
+        for p in all
+            if RegExMatch(p.Cmd, re)
+                set[p.Pid] := true
+        Loop 3                                              ; pull in children (crashpad, netsimd, ...)
+            for p in all
+                if (!set.Has(p.Pid) && set.Has(p.PPid))
+                    set[p.Pid] := true
+        for pid in set
+            if ProcessExist(pid)
+                out.Push(pid)
+        return out
+    }
+
+    static WaitAvdGone(sec) {
+        deadline := A_TickCount + sec * 1000
+        Loop {
+            if !this.AvdProcesses().Length
+                return true
+            if (A_TickCount > deadline)
+                return false
+            Sleep(500)
+        }
+    }
+
+    static KillAvdProcesses() {
+        for pid in this.AvdProcesses() {
+            Logger.Warn("Force-terminating emulator process " pid)
+            try RunWait('taskkill /PID ' pid ' /T /F', , "Hide")
+            try ProcessClose(pid)
+        }
+    }
+
+    ; Lock files left behind by a killed emulator make the next launch fail ("AVD already running").
+    static CleanStaleLocks() {
+        if this.AvdProcesses().Length
+            return
+        n := 0
+        Loop Files Sdk.AvdDir(this.Avd) "\*.lock" {
+            try {
+                FileDelete(A_LoopFileFullPath)
+                n++
+            }
+        }
+        if n
+            Logger.Info("Removed " n " stale AVD lock file(s)")
+    }
+
     ; ================= lifecycle =================
-    ; Enforces [AvdConfig] keys in the AVD's config.ini (only when something differs).
     static EnsureAvdConfig() {
         sec := ""
         try sec := IniRead(Config.Path, "AvdConfig")
@@ -80,6 +148,16 @@ class Emulator {
     }
 
     static Launch() {
+        ; 1) never launch on top of a previous instance that is still saving / exiting
+        if (left := this.AvdProcesses()).Length {
+            Logger.Warn("Previous emulator still alive (" left.Length " process(es)) - waiting for it to finish")
+            if !this.WaitAvdGone(25) {
+                Logger.Warn("Still alive after 25 s - force-killing before launch")
+                this.KillAvdProcesses()
+                this.WaitAvdGone(10)
+            }
+        }
+        this.CleanStaleLocks()
         this.EnsureAvdConfig()
         if Config.Bool("Emulator", "DisableQtDpiScaling", true) {
             EnvSet("QT_ENABLE_HIGHDPI_SCALING", "0")
@@ -90,12 +168,14 @@ class Emulator {
             . " -gpu " Config.Get("Emulator", "GpuMode", "host")
             . " -no-boot-anim -netdelay none -netspeed full"
             . " -camera-back none -camera-front none"
-        if Config.Bool("Emulator", "ForceColdBoot", false)
+        cold := this.ColdBootNext || Config.Bool("Emulator", "ForceColdBoot", false)
+        this.ColdBootNext := false
+        if cold
             args .= " -no-snapshot-load"
         if ((extra := Trim(Config.Get("Emulator", "ExtraArgs", ""))) != "")
             args .= " " extra
         logFile := Logger.Dir "\emulator.log"
-        Logger.Info("Launching emulator: " args)
+        Logger.Info("Launching emulator" (cold ? " (COLD BOOT)" : "") ": " args)
         Run(A_ComSpec ' /c ""' Sdk.EmulatorExe '" ' args ' > "' logFile '" 2>&1"', Sdk.Root "\emulator", "Hide", &pid)
         this._launcherPid := pid
     }
@@ -114,17 +194,23 @@ class Emulator {
 
     static WaitMain(timeoutSec, cancelled) {
         deadline := A_TickCount + timeoutSec * 1000
+        lastCheck := 0
         while (A_TickCount < deadline) {
             if cancelled()
                 return 0
             if (h := this.FindMain())
                 return h
-            if (this._launcherPid && !ProcessExist(this._launcherPid) && !ProcessExist("qemu-system-x86_64.exe")) {
-                Logger.Error("Emulator exited during launch. Tail of emulator.log:`n" this.LogTail())
-                return 0
+            ; launcher gone and no emulator process of ours left -> it died (error in emulator.log)
+            if (this._launcherPid && !ProcessExist(this._launcherPid) && A_TickCount - lastCheck > 2000) {
+                lastCheck := A_TickCount
+                if !this.AvdProcesses().Length {
+                    Logger.Error("Emulator exited during launch. Tail of emulator.log:`n" this.LogTail())
+                    return 0
+                }
             }
             Sleep(250)
         }
+        Logger.Error("Emulator window did not appear within " timeoutSec " s. Tail of emulator.log:`n" this.LogTail())
         return 0
     }
 
@@ -149,11 +235,12 @@ class Emulator {
         this.Pid := W32.Pid(hwnd)
         this._moved := Map()
         this._fillWarned := false
+        EmuConsole.Close()                                  ; new instance -> reconnect lazily
         Logger.Info(Format("Attached to emulator window 0x{:X} (pid {}, class {})", hwnd, this.Pid, W32.ClassName(hwnd)))
         this._InstallHook()
         this._TuneProcess(this.Pid)
         if !W32.IsVisible(hwnd)
-            W32.ShowWin(hwnd, 8)                        ; SW_SHOWNA
+            W32.ShowWin(hwnd, 8)
         this.Snap()
         this.SweepAux()
         SetTimer(this._watchFn, 1000)
@@ -173,9 +260,9 @@ class Emulator {
     }
 
     static PostBoot() {
-        keys := "224"                                   ; KEYCODE_WAKEUP
+        keys := "224"
         if Config.Bool("Emulator", "GoHomeOnStart", true)
-            keys .= " 3"                                ; KEYCODE_HOME
+            keys .= " 3"
         this.Shell("input keyevent " keys, 10000)
     }
 
@@ -184,20 +271,30 @@ class Emulator {
             return this._Cleanup(true)
         this.State := "stopping"
         SetTimer(this._watchFn, 0)
+        EmuConsole.Close()
         Logger.Info("Graceful shutdown: closing emulator window (saves Quick Boot snapshot)")
-        this.Shell("input keyevent 127", 5000)          ; KEYCODE_MEDIA_PAUSE
+        this.Shell("input keyevent 127", 5000)
         if W32.IsWindow(this.Main)
-            W32.Post(this.Main, 0x0010)                 ; WM_CLOSE == clicking the emulator's X
-        if this._WaitExit(timeoutSec)
-            return this._Cleanup(true)
-        Logger.Warn("Window close timed out; sending 'adb emu kill'")
-        this.Console("kill", 15000)
-        if this._WaitExit(30)
-            return this._Cleanup(true)
-        Logger.Error("Emulator still running; force-terminating (next start will cold-boot)")
-        try ProcessClose(this.Pid)
-        this._WaitExit(10)
-        return this._Cleanup(false)
+            W32.Post(this.Main, 0x0010)
+        clean := this._WaitExit(timeoutSec)
+        if !clean {
+            Logger.Warn("Window close timed out; sending 'adb emu kill'")
+            this.Console("kill", 15000)
+            clean := this._WaitExit(30)
+        }
+        if !clean {
+            Logger.Error("Emulator still running; force-terminating (next start will cold-boot)")
+            this.KillAvdProcesses()
+            this._WaitExit(10)
+        }
+        ; wait for the launcher/helpers to finish, then make sure nothing can block the next start
+        if !this.WaitAvdGone(20) {
+            Logger.Warn("Emulator helper processes still alive - killing them")
+            this.KillAvdProcesses()
+            this.WaitAvdGone(10)
+        }
+        this.CleanStaleLocks()
+        return this._Cleanup(clean)
     }
 
     static IsAlive() {
@@ -206,6 +303,13 @@ class Emulator {
         if (h := this.FindMain()) {
             this.Main := h, this.Pid := W32.Pid(h)
             return true
+        }
+        if !this.Pid {                                      ; no window, no pid: a hung/windowless qemu still counts
+            left := this.AvdProcesses()
+            if left.Length {
+                this.Pid := left[1]
+                return true
+            }
         }
         return false
     }
@@ -217,17 +321,16 @@ class Emulator {
             return false
         W32.DpiAware()
         if W32.IsIconic(h)
-            W32.ShowWin(h, 4)                           ; SW_SHOWNOACTIVATE
+            W32.ShowWin(h, 4)
         st := W32.GetStyle(h)
-        if (st & 0x01000000)                            ; WS_MAXIMIZE
+        if (st & 0x01000000)
             W32.ShowWin(h, 9), st := W32.GetStyle(h)
-        ; strip WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
         newSt := st & ~(0x00C00000 | 0x00040000 | 0x00080000 | 0x00020000 | 0x00010000)
         if (newSt != st)
             W32.SetStyle(h, newSt)
         this._ApplyExStyle(h)
         after := (this.State = "running" && this.KeepOnTop) ? W32.HWND_TOPMOST : W32.HWND_NOTOPMOST
-        W32.SetPos(h, after, m.Left, m.Top, m.Width, m.Height, 0x0010 | 0x0020 | 0x0040) ; NOACTIVATE|FRAMECHANGED|SHOWWINDOW
+        W32.SetPos(h, after, m.Left, m.Top, m.Width, m.Height, 0x0010 | 0x0020 | 0x0040)
         W32.NoRoundCorners(h)
         return true
     }
@@ -308,7 +411,7 @@ class Emulator {
                 this.OnExited.Call()
             return
         }
-        this._ApplyExStyle(this.Main)                   ; Qt may reset styles; keep them ours
+        this._ApplyExStyle(this.Main)
         this.SweepAux()
         if (this.State = "starting") {
             if !this._GeometryOk() || (W32.GetExStyle(this.Main) & 0x8)
@@ -337,10 +440,6 @@ class Emulator {
             && Abs(r.R - m.Right) <= 1 && Abs(r.B - m.Bottom) <= 1
     }
 
-    ; Extended styles that make the TV window "not part of Windows":
-    ;   TOOLWINDOW  : no taskbar button, not in Alt+Tab/Task View, visible on every virtual desktop
-    ;   NOACTIVATE  : Windows never hands it focus (only the focus hotkey does)
-    ;   LAYERED     : always DWM-composited -> no independent-flip promotion -> no tearing
     static _ApplyExStyle(h) {
         ex := W32.GetExStyle(h)
         want := ex & ~(0x00000001 | 0x00000100 | 0x00000200 | 0x00020000)
@@ -361,15 +460,15 @@ class Emulator {
     static _DeleteTaskbarTab(h) {
         try {
             tb := ComObject("{56FDF344-FD6D-11d0-958A-006097C9A090}", "{56FDF342-FD6D-11d0-958A-006097C9A090}")
-            ComCall(3, tb)                  ; HrInit
-            ComCall(5, tb, "ptr", h)        ; DeleteTab
+            ComCall(3, tb)
+            ComCall(5, tb, "ptr", h)
         }
     }
 
     static _RestoreFromMinimize(*) {
         if W32.IsWindow(this.Main) && W32.IsIconic(this.Main) {
-            W32.ShowWin(this.Main, 4)                   ; restore without activating
-            Logger.Info("Emulator was minimized (Win+D / Win+M?) - restored")
+            W32.ShowWin(this.Main, 4)
+            Logger.Info("Emulator was minimized - restored")
         }
         this.Snap()
     }
@@ -377,7 +476,7 @@ class Emulator {
     static _HandleAux(h) {
         if (h = this.Main) || !W32.IsWindow(h) || !W32.IsVisible(h)
             return
-        if (W32.GetExStyle(h) & 0x80) {                 ; side toolbar, extended controls, tooltips
+        if (W32.GetExStyle(h) & 0x80) {
             if (this.HideChrome && this.State != "stopping")
                 W32.ShowWin(h, 0)
             return
@@ -399,7 +498,7 @@ class Emulator {
             return
         if !this._hookCb
             this._hookCb := CallbackCreate(ObjBindMethod(this, "_OnWinEvent"), , 7)
-        for ev in [0x8002, 0x0016]                      ; OBJECT_SHOW, SYSTEM_MINIMIZESTART (emulator process only)
+        for ev in [0x8002, 0x0016]
             this._hooks.Push(DllCall("SetWinEventHook", "uint", ev, "uint", ev, "ptr", 0
                 , "ptr", this._hookCb, "uint", this.Pid, "uint", 0, "uint", 0, "ptr"))
     }
@@ -424,12 +523,10 @@ class Emulator {
 
     static _TuneProcess(pid) {
         if Config.Bool("Performance", "DisablePowerThrottling", true) {
-            h := DllCall("OpenProcess", "uint", 0x0200, "int", 0, "uint", pid, "ptr")   ; PROCESS_SET_INFORMATION
+            h := DllCall("OpenProcess", "uint", 0x0200, "int", 0, "uint", pid, "ptr")
             if h {
                 st := Buffer(12, 0)
-                NumPut("uint", 1, st, 0)                ; Version
-                NumPut("uint", 1, st, 4)                ; ControlMask = EXECUTION_SPEED
-                NumPut("uint", 0, st, 8)                ; StateMask   = 0 -> never throttle
+                NumPut("uint", 1, st, 0), NumPut("uint", 1, st, 4), NumPut("uint", 0, st, 8)
                 ok := DllCall("SetProcessInformation", "ptr", h, "int", 4, "ptr", st, "uint", 12)
                 DllCall("CloseHandle", "ptr", h)
                 Logger.Info("Power throttling (EcoQoS) disabled for emulator: " (ok ? "ok" : "failed"))
@@ -474,6 +571,7 @@ class Emulator {
     static _Cleanup(result := true) {
         SetTimer(this._watchFn, 0)
         this._RemoveHook()
+        EmuConsole.Close()
         this.Main := 0, this.Pid := 0
         this.Activatable := false
         this.State := "stopped"

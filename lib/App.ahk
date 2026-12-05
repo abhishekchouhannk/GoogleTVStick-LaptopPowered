@@ -1,21 +1,22 @@
-; lib\App.ahk - orchestration: modes, lifecycle, tray, hotkeys
+; lib\App.ahk - orchestration: modes, lifecycle, displays, tray, hotkeys
 class App {
-    static Mode := "tv"                ; "tv" (Independent TV) | "monitor" (TV is a normal display)
+    static Mode := "tv"
     static _gen := 0
     static _restartTimes := []
-    static _resnapFn := ""
     static _tray := ""
     static _modeMenu := ""
+    static _dispMenu := ""
+    static _remoteMenu := ""
     static _labels := Map()
+    static _lostDisplay := false
 
     static Init() {
         this.Mode := (StrLower(Trim(Config.Get("General", "Mode", "tv"))) = "monitor") ? "monitor" : "tv"
-        this._resnapFn := ObjBindMethod(this, "Resnap")
         Emulator.OnExited := ObjBindMethod(this, "_OnEmulatorExited")
         this._InitTray()
         this._InitHotkeys()
         OnExit(ObjBindMethod(this, "_OnScriptExit"))
-        OnMessage(0x007E, ObjBindMethod(this, "_OnDisplayChange"))   ; WM_DISPLAYCHANGE
+        OnMessage(0x007E, ObjBindMethod(this, "_OnDisplayChange"))
         SetTimer(ObjBindMethod(this, "RefreshTray"), 1500)
         this.RefreshTray()
         Logger.Info("Mode: " this.Mode)
@@ -31,8 +32,9 @@ class App {
         this.Mode := mode
         Config.Set("General", "Mode", mode)
         Logger.Info("Mode -> " mode)
+        Remote.Update()
         if (mode = "monitor") {
-            this.Stop()                                   ; saves snapshot, then releases the TV
+            this.Stop()
             try TrayTip("The LG TV is now a normal extended display.", "Google TV Host", "Iconi")
         } else {
             this.Start()
@@ -54,11 +56,12 @@ class App {
 
         mon := Monitors.FindTv()
         if !mon {
-            Logger.Error("TV display not found")
-            MsgBox("Couldn't find the TV (TvMatch=" Config.Get("Display", "TvMatch", "") ").`n`n"
-                . "Connected displays:`n" Monitors.Describe(), "Google TV Host", "Icon! 0x40000")
+            Logger.Error("No usable TV display (the built-in panel is never used)")
+            MsgBox("No external display to use as the TV.`n`nConnected displays:`n" Monitors.Describe()
+                . "`nPick one under tray > TV display, or plug the TV in.", "Google TV Host", "Icon! 0x40000")
             return
         }
+        this._lostDisplay := false
         Logger.Info(Format("TV: #{} '{}' {}x{} at {},{}", mon.Index, mon.Name, mon.Width, mon.Height, mon.Left, mon.Top))
         Emulator.Mon := mon
         Emulator.Activatable := false
@@ -73,14 +76,22 @@ class App {
         } else {
             Emulator.PrePosition(mon)
             Emulator.Launch()
-            hwnd := Emulator.WaitMain(Config.Int("Emulator", "WindowTimeoutSec", 90), cancelled)
+            hwnd := Emulator.WaitMain(Config.Int("Emulator", "WindowTimeoutSec", 120), cancelled)
+            if (!hwnd && !cancelled()) {                ; one automatic retry after a full cleanup
+                Logger.Warn("Launch failed - cleaning up and retrying once")
+                Emulator.KillAvdProcesses()
+                Emulator.WaitAvdGone(10)
+                Emulator.CleanStaleLocks()
+                Emulator.Launch()
+                hwnd := Emulator.WaitMain(Config.Int("Emulator", "WindowTimeoutSec", 120), cancelled)
+            }
         }
         if cancelled()
             return
         if !hwnd
-            return this._Fail("The emulator window never appeared. See logs\emulator.log.")
+            return this._Fail("The emulator did not start. See logs\emulator.log.")
         Emulator.Attach(hwnd)
-        AudioRouting.Start()                              ; route as early as possible
+        AudioRouting.Start()
 
         booted := Emulator.WaitBoot(Config.Int("Emulator", "BootTimeoutSec", 240), cancelled)
         if cancelled()
@@ -98,7 +109,8 @@ class App {
     }
 
     static Stop(exitAfter := false) {
-        ++this._gen                                       ; cancels any Start() in progress
+        ++this._gen
+        Remote.ReleaseAll()
         if (Emulator.State = "starting" && !Emulator.IsAlive()) {
             if (h := Emulator.WaitMain(60, () => false))
                 Emulator.Attach(h)
@@ -113,12 +125,13 @@ class App {
             ok := Emulator.Shutdown(Config.Int("Shutdown", "GracefulTimeoutSec", 90))
             Logger.Info("Google TV shut down (clean=" ok ")")
         } else {
+            Emulator.CleanStaleLocks()
             Emulator._Cleanup()
         }
         if exitAfter
             ExitApp()
         if (this.Mode = "tv" && IsObject(Emulator.Mon)) {
-            Loader.Backdrop(Emulator.Mon)                 ; black TV = "stick switched off"
+            Loader.Backdrop(Emulator.Mon)
             Loader.RaiseAbove()
             Isolation.KeepAwake(false)
         } else {
@@ -142,23 +155,52 @@ class App {
         this.Start()
     }
 
+    ; Saves the current state, then boots fresh (fixes a wedged app / crackling audio)
+    static ColdBoot(*) {
+        if (this.Mode != "tv")
+            return
+        Emulator.ColdBootNext := true
+        Logger.Info("Cold boot requested")
+        if (Emulator.State = "stopped")
+            this.Start()
+        else
+            this.Restart()
+    }
+
     static Resnap(*) {
         if (this.Mode != "tv")
             return
-        if (mon := Monitors.FindTv()) {
-            Emulator.Mon := mon
-            if Isolation.Active
-                Isolation.SetMonitor(mon)
-        }
-        if (Emulator.State != "running" && Emulator.State != "starting")
+        mon := Monitors.FindTv()
+        if !mon {
+            if (Emulator.State = "running" || Emulator.State = "starting" || Isolation.Active)
+                this._DisplayLost()
             return
+        }
+        Emulator.Mon := mon
+        if Isolation.Active
+            Isolation.SetMonitor(mon)
+        if (Emulator.State != "running" && Emulator.State != "starting") {
+            if (Isolation.Active) {
+                Loader.Backdrop(mon)
+                Loader.RaiseAbove()
+            }
+            return
+        }
         Emulator.Snap()
         Emulator.SweepAux()
         if (Emulator.State = "running") {
-            Loader.Backdrop(Emulator.Mon, Emulator.KeepOnTop ? 0 : Emulator.Main)
+            Loader.Backdrop(mon, Emulator.KeepOnTop ? 0 : Emulator.Main)
             SetTimer(() => Emulator.VerifyFill(), -1000)
         }
         Isolation.Sweep()
+    }
+
+    ; ================= displays =================
+    static SelectDisplay(id) {
+        Config.Set("Display", "TvOverride", id)
+        Logger.Info("TV display override -> " (id = "" ? "auto" : id))
+        this._RebuildDisplayMenu()
+        this.Resnap()
     }
 
     static ShowAudioStatus(*) {
@@ -172,12 +214,11 @@ class App {
     static ShowDisplays(*) {
         txt := Monitors.Describe()
         tv := Monitors.FindTv()
-        txt .= "`nTvMatch='" Config.Get("Display", "TvMatch", "") "'  ->  " (tv ? "#" tv.Index " " tv.Name : "NO MATCH")
+        txt .= "`nTV display -> " (tv ? "#" tv.Index " " tv.Name : "NONE (no eligible external display)")
         A_Clipboard := txt
         MsgBox(txt "`n`n(copied to clipboard)", "Google TV Host - displays", "0x40000")
     }
 
-    ; "^!+g" -> "Ctrl+Alt+Shift+G"
     static KeyName(k) {
         s := ""
         while (StrLen(k) > 1 && InStr("^!+#*~$<>", SubStr(k, 1, 1))) {
@@ -190,13 +231,14 @@ class App {
     ; ================= internals =================
     static _Reveal() {
         Emulator.State := "running"
-        Emulator.Snap()                                   ; topmost now, still under the loader
+        Emulator.Snap()
         Loader.RaiseAbove()
         Loader.FadeToBackdrop(Config.Int("Loader", "FadeMs", 450), Emulator.KeepOnTop ? 0 : Emulator.Main)
         if Config.Bool("Isolation", "FocusTvOnStart", false)
             Isolation.ToggleFocus()
         SetTimer(() => Emulator.VerifyFill(), -1500)
         AudioRouting.Tick()
+        Remote.Update()
         this.RefreshTray()
         Logger.Info("Google TV is up")
     }
@@ -204,15 +246,47 @@ class App {
     static _Fail(msg) {
         Logger.Error(msg)
         if IsObject(Emulator.Mon)
-            Loader.Show(Emulator.Mon, msg "`nUse the tray menu (Restart) to retry.")
+            Loader.Show(Emulator.Mon, msg "`nUse the tray menu (Restart / Cold boot) to retry.")
         try TrayTip(msg, "Google TV Host", "Iconx")
-        if !(Emulator.IsAlive() && W32.IsWindow(Emulator.Main))
+        if !Emulator.Main {                              ; nothing usable came up: leave no orphans behind
+            Emulator.KillAvdProcesses()
+            Emulator.WaitAvdGone(10)
+            Emulator.CleanStaleLocks()
             Emulator._Cleanup()
+        }
         this.RefreshTray()
+    }
+
+    static _DisplayLost() {
+        Logger.Warn("TV display lost - stopping Google TV (state will be saved). Nothing is shown on the laptop.")
+        this._lostDisplay := true
+        Isolation.Disable()
+        Loader.Hide()
+        if W32.IsWindow(Emulator.Main)
+            W32.ShowWin(Emulator.Main, 0)                ; keep the TV window off the laptop while it saves
+        Emulator.Mon := ""
+        try TrayTip("TV display disconnected. Google TV is shutting down (state saved).`nIt resumes when a display comes back.", "Google TV Host", "Icon!")
+        SetTimer(() => App.Stop(), -10)
+    }
+
+    static _OnDisplayChange(*) {
+        SetTimer(ObjBindMethod(this, "_AfterDisplayChange"), -1500)
+    }
+    static _AfterDisplayChange() {
+        this._RebuildDisplayMenu()
+        if (this.Mode != "tv")
+            return
+        if (Emulator.State = "stopped" && !Isolation.Active) {
+            if (this._lostDisplay && Monitors.FindTv() && Config.Bool("General", "AutoStart", true))
+                this.Start()
+            return
+        }
+        this.Resnap()
     }
 
     static _OnEmulatorExited() {
         AudioRouting.Stop()
+        Remote.ReleaseAll()
         if (this.Mode != "tv")
             return
         now := A_TickCount, recent := []
@@ -223,45 +297,85 @@ class App {
         if (Config.Bool("General", "AutoRestart", true) && recent.Length < 3) {
             this._restartTimes.Push(now)
             Logger.Warn("Auto-restarting Google TV")
-            Loader.Show(Emulator.Mon)
+            if IsObject(Emulator.Mon)
+                Loader.Show(Emulator.Mon)
             SetTimer(() => App.Start(), -3000)
         } else {
             this._Fail("Google TV stopped unexpectedly.")
         }
     }
 
+    ; Every exit (except reload / second instance) leaves NO emulator or adb process behind.
     static _OnScriptExit(reason, code) {
-        if ((reason = "Shutdown" || reason = "Logoff") && Emulator.IsAlive()) {
+        keep := (reason = "Reload" || reason = "Single") && Config.Bool("General", "KeepEmulatorOnReload", true)
+        Logger.Info("Host exiting (" reason ")" (keep ? " - leaving Google TV running" : ""))
+        Remote.Shutdown()
+        if (!keep && Emulator.IsAlive()) {
             h := Loader.Hwnd ? Loader.Hwnd : A_ScriptHwnd
             DllCall("ShutdownBlockReasonCreate", "ptr", h, "wstr", "Saving Google TV state...")
-            Emulator.Shutdown(45)
+            Emulator.Shutdown((reason = "Shutdown" || reason = "Logoff") ? 45 : 90)
             DllCall("ShutdownBlockReasonDestroy", "ptr", h)
         }
+        if (!keep && Config.Bool("General", "KillAdbServerOnExit", true))
+            Sdk.RunCapture('"' Sdk.AdbExe '" kill-server', 10000)
+        EmuConsole.Close()
         AudioRouting.Stop()
         Isolation.Disable()
         Emulator._RemoveHook()
         return 0
     }
 
-    static _OnDisplayChange(*) {
-        SetTimer(this._resnapFn, -2000)
-    }
-
     static _Hint(name, def) {
         k := Config.Get("Hotkeys", name, def)
         return (k = "") ? "" : "`t" this.KeyName(k)
     }
+    static _DisplayItem(id) {
+        return (*) => App.SelectDisplay(id)
+    }
+
+    static _RebuildDisplayMenu() {
+        dm := this._dispMenu
+        if !dm
+            return
+        dm.Delete()
+        override := Trim(Config.Get("Display", "TvOverride", ""))
+        auto := "Auto  (match '" Config.Get("Display", "TvMatch", "LG TV") "')"
+        dm.Add(auto, this._DisplayItem(""), "Radio")
+        if (override = "")
+            dm.Check(auto)
+        any := false
+        for m in Monitors.List() {
+            if m.Internal
+                continue                                     ; the laptop panel is never offered
+            any := true
+            id := m.HwId != "" ? m.HwId : m.Device
+            label := Format("{}  ({}x{}) #{}{}", m.Name, m.Width, m.Height, m.Index, m.Primary ? "  [primary]" : "")
+            dm.Add(label, this._DisplayItem(id), "Radio")
+            if (override != "" && override = id)
+                dm.Check(label)
+        }
+        if !any {
+            dm.Add("(no external display connected)", (*) => 0)
+            dm.Disable("(no external display connected)")
+        }
+        dm.Add()
+        dm.Add("Re-scan displays", (*) => App._RebuildDisplayMenu())
+        dm.Add("List displays...", (*) => App.ShowDisplays())
+    }
 
     static _InitTray() {
         L := this._labels
-        L["header"]  := "Google TV: stopped"
-        L["modeTv"]  := "Independent TV (Google TV owns the LG)"
-        L["modeMon"] := "TV as a normal monitor"
-        L["start"]   := "Start Google TV" this._Hint("StartStop", "^!+g")
-        L["stop"]    := "Stop Google TV (save state)" this._Hint("StartStop", "^!+g")
-        L["restart"] := "Restart Google TV" this._Hint("Restart", "^!+r")
-        L["resnap"]  := "Re-snap to TV" this._Hint("Resnap", "^!+s")
-        L["focus"]   := "Switch keyboard: TV / Windows" this._Hint("FocusToggle", "^!t")
+        L["header"]   := "Google TV: stopped"
+        L["modeTv"]   := "Independent TV (Google TV owns the TV)"
+        L["modeMon"]  := "TV as a normal monitor"
+        L["start"]    := "Start Google TV" this._Hint("StartStop", "^!+g")
+        L["stop"]     := "Stop Google TV (save state)" this._Hint("StartStop", "^!+g")
+        L["restart"]  := "Restart Google TV" this._Hint("Restart", "^!+r")
+        L["cold"]     := "Cold boot Google TV (fresh boot, state is still saved first)" this._Hint("ColdBoot", "^!+c")
+        L["resnap"]   := "Re-snap to TV" this._Hint("Resnap", "^!+s")
+        L["focus"]    := "Switch keyboard: TV / Windows" this._Hint("FocusToggle", "^!t")
+        L["rEnabled"] := "Remote enabled"
+        L["rAll"]     := "Inspector: show ALL keyboards"
 
         A_IconTip := "Google TV Host"
         m := A_TrayMenu
@@ -273,13 +387,24 @@ class App {
         mm.Add(L["modeTv"], (*) => App.SetMode("tv"), "Radio")
         mm.Add(L["modeMon"], (*) => App.SetMode("monitor"), "Radio")
         m.Add("Mode" this._Hint("Mode", "^!+m"), mm)
+        this._dispMenu := Menu()
+        m.Add("TV display", this._dispMenu)
         m.Add()
         m.Add(L["start"], (*) => App.Start())
         m.Add(L["stop"], (*) => App.Stop())
         m.Add(L["restart"], (*) => App.Restart())
+        m.Add(L["cold"], (*) => App.ColdBoot())
         m.Add(L["resnap"], (*) => App.Resnap())
         m.Add(L["focus"], (*) => Isolation.ToggleFocus())
         m.Add()
+        rm := Menu()
+        rm.Add(L["rEnabled"], (*) => Remote.SetEnabled(!Remote.Enabled))
+        rm.Add("Inspect last keys...", (*) => Remote.Inspect())
+        rm.Add(L["rAll"], (*) => (Remote.InspectAll := !Remote.InspectAll))
+        rm.Add("List input devices...", (*) => Remote.ListDevices())
+        rm.Add("Re-scan devices", (*) => Remote.Rescan())
+        rm.Add("Test: send DPAD_RIGHT to Google TV", (*) => Remote.Test())
+        m.Add("Remote", rm)
         am := Menu()
         am.Add("Audio status..." this._Hint("AudioStatus", "^!+a"), (*) => App.ShowAudioStatus())
         am.Add("Re-apply TV routing now", (*) => AudioRouting.Tick())
@@ -296,7 +421,8 @@ class App {
         m.Add()
         m.Add("Shut down Google TV && exit" this._Hint("ShutdownExit", "^!+q"), (*) => App.Stop(true))
         m.Default := L["resnap"]
-        this._tray := m, this._modeMenu := mm
+        this._tray := m, this._modeMenu := mm, this._remoteMenu := rm
+        this._RebuildDisplayMenu()
     }
 
     static RefreshTray(*) {
@@ -304,15 +430,15 @@ class App {
             return
         L := this._labels, m := this._tray, st := Emulator.State
         hdr := "Google TV: " st (this.Mode = "monitor" ? "  |  TV = normal monitor" : "")
+            . (Remote.Present ? "  |  remote" : "")
         if (hdr != L["header"]) {
             try m.Rename(L["header"], hdr)
             L["header"] := hdr
         }
-        if (this.Mode = "tv") {
+        if (this.Mode = "tv")
             this._modeMenu.Check(L["modeTv"]), this._modeMenu.Uncheck(L["modeMon"])
-        } else {
+        else
             this._modeMenu.Check(L["modeMon"]), this._modeMenu.Uncheck(L["modeTv"])
-        }
         running := (st = "running")
         for id in ["stop", "restart", "resnap", "focus"] {
             if running
@@ -324,19 +450,26 @@ class App {
             m.Enable(L["start"])
         else
             m.Disable(L["start"])
+        if (st = "stopped" || running)
+            m.Enable(L["cold"])
+        else
+            m.Disable(L["cold"])
+        rm := this._remoteMenu
+        Remote.Enabled ? rm.Check(L["rEnabled"]) : rm.Uncheck(L["rEnabled"])
+        Remote.InspectAll ? rm.Check(L["rAll"]) : rm.Uncheck(L["rAll"])
+        Remote.Update()
         A_IconTip := "Google TV Host`n" hdr
     }
 
     static _InitHotkeys() {
-        ; 1) The single cross-environment key - works from both sides.
         k := Config.Get("Hotkeys", "FocusToggle", "^!t")
         if (k != "")
             this._Bind(k, (*) => Isolation.ToggleFocus())
-        ; 2) Management keys - Windows side only (never while the TV has the keyboard).
         HotIf((*) => !Isolation.TrapKeys())
         binds := Map(
             "StartStop",    ["^!+g", (*) => App.StartStop()],
             "Restart",      ["^!+r", (*) => App.Restart()],
+            "ColdBoot",     ["^!+c", (*) => App.ColdBoot()],
             "Resnap",       ["^!+s", (*) => App.Resnap()],
             "Mode",         ["^!+m", (*) => App.ToggleMode()],
             "AudioStatus",  ["^!+a", (*) => App.ShowAudioStatus()],

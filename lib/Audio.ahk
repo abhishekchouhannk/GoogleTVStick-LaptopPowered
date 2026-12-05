@@ -123,6 +123,27 @@ class CoreAudio {
         DllCall("ole32\PropVariantClear", "ptr", pv)
         return name
     }
+    ; IAudioEndpointVolume for one render endpoint (by MMDevice id)
+    static EndpointVolume(id) {
+        p := 0
+        ComCall(5, this.Enumerator(), "wstr", id, "ptr*", &p)          ; GetDevice
+        dev := ComValue(13, p)
+        pv := 0
+        ComCall(3, dev, "ptr", this.Guid("{5CDF2C82-841E-4546-9722-0CF74078229A}"), "uint", 23, "ptr", 0, "ptr*", &pv)
+        return ComValue(13, pv)
+    }
+    static GetVolume(ev) {
+        v := 0.0
+        ComCall(9, ev, "float*", &v)                                   ; GetMasterVolumeLevelScalar
+        return v
+    }
+    static SetVolume(ev, v) => ComCall(7, ev, "float", v, "ptr", 0)    ; SetMasterVolumeLevelScalar
+    static GetMute(ev) {
+        m := 0
+        ComCall(15, ev, "int*", &m)
+        return m
+    }
+    static SetMute(ev, m) => ComCall(14, ev, "int", m ? 1 : 0, "ptr", 0)
 }
 
 ; Per-application default output device. Undocumented WinRT factory

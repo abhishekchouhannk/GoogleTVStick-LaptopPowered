@@ -11,10 +11,12 @@ Persistent
 #Include %A_ScriptDir%\lib\Audio.ahk
 #Include %A_ScriptDir%\lib\AudioRouting.ahk
 #Include %A_ScriptDir%\lib\Emulator.ahk
+#Include %A_ScriptDir%\lib\EmuConsole.ahk
 #Include %A_ScriptDir%\lib\Isolation.ahk
+#Include %A_ScriptDir%\lib\Remote.ahk
 #Include %A_ScriptDir%\lib\App.ahk
 
-W32.DpiAware()          ; physical pixels on every monitor
+W32.DpiAware()
 Logger.Init()
 try {
     Sdk.Init()
@@ -25,5 +27,6 @@ try {
     ExitApp(1)
 }
 App.Init()
+Remote.Init()
 if (App.Mode = "tv" && Config.Bool("General", "AutoStart", true))
     SetTimer(() => App.Start(), -50)

@@ -5,6 +5,8 @@ class AudioRouting {
     static _userDefault := Map()
     static _warnedNoDevice := false
     static _warnedNotMoved := false
+    static _ev := ""
+    static _evId := ""
 
     static Enabled => Config.Bool("Audio", "RouteEmulatorToTv", true)
 
@@ -192,5 +194,45 @@ class AudioRouting {
             if (d.Id = id)
                 return d.Name
         return notFound = "?" ? id : notFound
+    }
+    ; Remote volume keys change the LG HDMI endpoint only (laptop speakers untouched)
+    static TvVolumeStep(dir) {
+        try {
+            ev := this._EndpointVolume()
+            if !ev
+                return ""
+            step := Config.Int("Remote", "VolumeStepPercent", 4) / 100.0
+            lvl := Max(0.0, Min(1.0, CoreAudio.GetVolume(ev) + dir * step))
+            CoreAudio.SetVolume(ev, lvl)
+            if (dir > 0 && CoreAudio.GetMute(ev))
+                CoreAudio.SetMute(ev, false)
+            return {Level: lvl, Muted: CoreAudio.GetMute(ev)}
+        } catch as e {
+            this._ev := ""
+            Logger.Warn("TV volume: " e.Message)
+            return ""
+        }
+    }
+    static TvMuteToggle() {
+        try {
+            ev := this._EndpointVolume()
+            if !ev
+                return ""
+            CoreAudio.SetMute(ev, !CoreAudio.GetMute(ev))
+            return {Level: CoreAudio.GetVolume(ev), Muted: CoreAudio.GetMute(ev)}
+        } catch as e {
+            this._ev := ""
+            Logger.Warn("TV mute: " e.Message)
+            return ""
+        }
+    }
+    static _EndpointVolume() {
+        dev := IsObject(this.TvDevice) ? this.TvDevice : this.FindTvDevice()
+        if !dev
+            return ""
+        if (this._ev && this._evId = dev.Id)
+            return this._ev
+        this._ev := CoreAudio.EndpointVolume(dev.Id), this._evId := dev.Id
+        return this._ev
     }
 }

@@ -74,6 +74,12 @@ class Isolation {
     static SetMonitor(mon) {
         this.Tv := mon
         this._r := {L: mon.Left, T: mon.Top, R: mon.Right, B: mon.Bottom}
+        if this.Active {
+            this._RestoreTaskbars()
+            if Config.Bool("Isolation", "HideTaskbarOnTv", true)
+                this._HideTvTaskbar()
+            this._ParkCursor()
+        }
     }
 
     static KeepAwake(on) {
