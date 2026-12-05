@@ -230,7 +230,7 @@ class Remote {
         }
     }
 
-    static _HandleInput(hRaw) {
+static _HandleInput(hRaw) {
         size := 0
         DllCall("GetRawInputData", "ptr", hRaw, "uint", 0x10000003, "ptr", 0, "uint*", &size, "uint", 24)
         if !size
@@ -249,6 +249,16 @@ class Remote {
             up := flags & 1, e0 := (flags & 2) ? 1 : 0
             if dev.IsRemote {
                 act := this._vkMap.Has(vk) ? this._vkMap[vk] : ""
+                if (act = "") {
+                    switch vk {
+                        case 0x26: act := "DPAD_UP"
+                        case 0x28: act := "DPAD_DOWN"
+                        case 0x25: act := "DPAD_LEFT"
+                        case 0x27: act := "DPAD_RIGHT"
+                        case 0x0D: act := "DPAD_CENTER"
+                        case 0x08, 0x1B: act := "BACK"
+                    }
+                }
                 this._Record("REMOTE", dev, this._KeyDesc(vk, make, e0), up, act)
                 if (this.Enabled && App.Mode = "tv" && act != "")
                     this.Exec(act, up)
@@ -256,8 +266,15 @@ class Remote {
             }
             if this.InspectAll
                 this._Record("other", dev, this._KeyDesc(vk, make, e0), up, "")
-            if (this._blocking && this._blockedVk.Has(vk "|" e0))
-                this._Reinject(vk, make, e0, up)     ; laptop keyboard: pass it through untouched
+            if (this._blocking && (this._blockedVk.Has(vk "|" e0) || this._blockedVk.Has(vk "|0") || this._blockedVk.Has(vk "|1"))) {
+                name := GetKeyName("vk" Format("{:X}", vk))
+                if (name != "") {
+                    SetKeyDelay(-1, -1)
+                    SendEvent("{Blind}{" name (up ? " up}" : " down}"))
+                } else {
+                    this._Reinject(vk, make, e0, up)
+                }
+            }
         } else if (type = 2) {                       ; RIM_TYPEHID (consumer reports not claimed by kbdhid)
             if (dev.IsRemote || this.InspectAll)
                 this._HandleHid(buf, hDev, dev)
