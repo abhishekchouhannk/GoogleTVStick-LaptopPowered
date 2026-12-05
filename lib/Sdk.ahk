@@ -33,15 +33,14 @@ class Sdk {
         return this.AvdHome "\" name ".avd"
     }
 
-    ; Run a console command hidden (no flashing windows), with timeout, return its output.
-    static RunCapture(cmdLine, timeoutMs := 15000) {
-        tmp := A_Temp "\gtvhost_" A_TickCount "_" Random(1000, 9999) ".txt"
-        Run(A_ComSpec ' /c "' cmdLine ' > "' tmp '" 2>&1"', , "Hide", &pid)
-        if ProcessWaitClose(pid, timeoutMs / 1000)
-            try ProcessClose(pid)
-        out := ""
-        try out := FileRead(tmp)
-        try FileDelete(tmp)
-        return Trim(out, " `t`r`n")
+    ; adb/any console command with output + timeout (the process is killed on timeout, never orphaned)
+    static RunCapture(cmdLine, timeoutMs := 15000) => Proc.Capture(cmdLine, timeoutMs)
+
+    ; Start the adb server from the host (outside the emulator's job) before launching the emulator
+    static AdbStartServer() => Proc.RunWait('"' this.AdbExe '" start-server', 20000)
+
+    static AdbKillServer() {
+        Proc.RunWait('"' this.AdbExe '" kill-server', 8000)
+        Logger.Info("adb server stopped")
     }
 }
