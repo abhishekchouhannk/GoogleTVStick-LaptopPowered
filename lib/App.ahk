@@ -455,8 +455,14 @@ class App {
         else
             m.Disable(L["cold"])
         rm := this._remoteMenu
-        Remote.Enabled ? rm.Check(L["rEnabled"]) : rm.Uncheck(L["rEnabled"])
-        Remote.InspectAll ? rm.Check(L["rAll"]) : rm.Uncheck(L["rAll"])
+        if Remote.Enabled
+            rm.Check(L["rEnabled"])
+        else
+            rm.Uncheck(L["rEnabled"])
+        if Remote.InspectAll
+            rm.Check(L["rAll"])
+        else
+            rm.Uncheck(L["rAll"])
         Remote.Update()
         A_IconTip := "Google TV Host`n" hdr
     }

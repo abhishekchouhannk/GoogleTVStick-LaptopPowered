@@ -169,7 +169,9 @@ class Remote {
         this.Rescan()
         s := ""
         for h, d in this.Devices
-            s .= Format("{} {}  {}`n     {}`n", d.IsRemote ? "[REMOTE]" : "        ", ["mouse", "keyboard", "hid"][d.Type + 1]
+            s .= Format("{} {}  {}`n     {}`n"
+                , d.IsRemote ? "[REMOTE]" : "        "
+                , (d.Type = 0) ? "mouse" : (d.Type = 1) ? "keyboard" : (d.Type = 2) ? "hid" : "type-" d.Type
                 , d.Product = "" ? "(no product string)" : d.Product, d.Path)
         s .= "`nDeviceMatch = " Config.Get("Remote", "DeviceMatch", "")
         A_Clipboard := s
