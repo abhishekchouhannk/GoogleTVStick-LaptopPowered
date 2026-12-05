@@ -37,6 +37,21 @@ class Remote {
         "hid:0c:0192", 0xB7, "hid:0c:0194", 0xB6
     )
 
+    static KeyCodes := Map(
+        "KEY_UP", "KEYCODE_DPAD_UP",
+        "KEY_DOWN", "KEYCODE_DPAD_DOWN",
+        "KEY_LEFT", "KEYCODE_DPAD_LEFT",
+        "KEY_RIGHT", "KEYCODE_DPAD_RIGHT",
+        "KEY_ENTER", "KEYCODE_DPAD_CENTER",
+        "KEY_BACK", "KEYCODE_BACK",
+        "KEY_HOME", "KEYCODE_HOME",
+        "KEY_HOMEPAGE", "KEYCODE_HOME",
+        "KEY_PLAYPAUSE", "KEYCODE_MEDIA_PLAY_PAUSE",
+        "KEY_VOLUMEUP", "KEYCODE_VOLUME_UP",
+        "KEY_VOLUMEDOWN", "KEYCODE_VOLUME_DOWN",
+        "KEY_MUTE", "KEYCODE_VOLUME_MUTE"
+    )
+
     static Init() {
         this._resolveFn := ObjBindMethod(this, "_ResolveQueue")
         this.Enabled := Config.Bool("Remote", "Enabled", true)
@@ -132,10 +147,13 @@ class Remote {
             TrayTip("Google TV isn't running.", "Google TV Host", "Icon!")
             return
         }
-        if (SubStr(t, 1, 4) = "adb:")
-            return Emulator.Shell(SubStr(t, 5), 10000)
-        if !EmuConsole.Tap(t)
-            TrayTip("Emulator console not reachable - key not sent.", "Google TV Host", "Icon!")
+        if (SubStr(t, 1, 4) = "adb:") {
+            SetTimer(() => Emulator.Shell(SubStr(t, 5), 10000), -1)
+            return
+        }
+        kc := this.KeyCodes.Has(t) ? this.KeyCodes[t] : t
+        SetTimer(() => Emulator.Shell("input keyevent " kc, 10000), -1)
+        TrayTip("Sent " kc " via adb", "Google TV Host", "Iconi")
     }
 
     static ReleaseAll() {
@@ -317,8 +335,10 @@ class Remote {
             }
             return
         }
-        if (!EmuConsole.Key(t, down) && down)
-            Logger.Warn("Remote: '" name "' not delivered - emulator console unavailable")
+        if down {
+            kc := this.KeyCodes.Has(t) ? this.KeyCodes[t] : t
+            SetTimer(() => Emulator.Shell("input keyevent " kc, 10000), -1)
+        }
     }
 
     static _Special(what) {
