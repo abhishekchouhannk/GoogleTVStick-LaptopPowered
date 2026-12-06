@@ -559,11 +559,10 @@ class KeyEngine:
         self.configure(s)
 
     def configure(self, s: Settings):
-        self.delay = s.getint("Bridge", "RepeatDelayMs", 400) / 1000
-        self.rate = max(s.getint("Bridge", "RepeatRateMs", 110), 40) / 1000
-        self.lp = s.getint("Bridge", "LongPressMs", 600) / 1000
-        keys = s.get("Bridge", "LongPressKeys", "KEY_ENTER|KEY_HOMEPAGE").split("|")
-        self.longpress = {AdbSink.keycode(k) for k in keys if k.strip()} - {None}
+        self.delay = 999999.0
+        self.rate = 999999.0
+        self.lp = 999999.0
+        self.longpress = set()
 
     def edge(self, kc: str, down: bool):
         with self.lock:
@@ -725,11 +724,15 @@ class BleLink:
 
     async def _locate(self):
         from winrt.windows.devices.bluetooth import BluetoothLEDevice
-        try:
-            if self.b.bt_addr:
-                dev = await BluetoothLEDevice.from_bluetooth_address_async(self.b.bt_addr)
+        if self.b.bt_addr:
+            try:
+                addr_num = int(str(self.b.bt_addr).replace(":", "").replace("-", ""), 16)
+                dev = await BluetoothLEDevice.from_bluetooth_address_async(addr_num)
                 if dev:
                     return dev
+            except Exception as e:
+                log("WARN", f"BLE address lookup skipped ({e}) - trying paired list")
+        try:
             from winrt.windows.devices.enumeration import DeviceInformation
             sel = BluetoothLEDevice.get_device_selector_from_pairing_state(True)
             rx = self.b.matcher.name_re or "Chromecast"
@@ -739,7 +742,7 @@ class BleLink:
                     if dev:
                         return dev
         except Exception as e:
-            log("WARN", f"BLE lookup failed: {e}")
+            log("WARN", f"BLE paired lookup failed: {type(e).__name__}: {e}")
         return None
 
     def _status_name(self) -> str:
