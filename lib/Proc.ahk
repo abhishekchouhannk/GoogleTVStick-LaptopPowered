@@ -1,7 +1,5 @@
 ; lib\Proc.ahk - hidden process launch (no cmd.exe), job objects, process-tree cleanup
 
-; A Windows Job Object. With kill-on-close, every process in it dies when the host's handle
-; closes - including when AutoHotkey crashes or is killed from Task Manager.
 class Job {
     h := 0
 
@@ -14,17 +12,16 @@ class Job {
     __Delete() {
         this.Close()
     }
-    ; KILL_ON_JOB_CLOSE (0x2000) | BREAKAWAY_OK (0x800: helpers that explicitly ask may leave; they're reaped separately)
     SetKillOnClose(on) {
         if !this.h
             return false
-        info := Buffer(144, 0)                                    ; JOBOBJECT_EXTENDED_LIMIT_INFORMATION (x64)
-        NumPut("uint", (on ? 0x2000 : 0) | 0x800, info, 16)       ; BasicLimitInformation.LimitFlags
+        info := Buffer(144, 0)
+        NumPut("uint", (on ? 0x2000 : 0) | 0x800, info, 16)
         return DllCall("SetInformationJobObject", "ptr", this.h, "int", 9, "ptr", info, "uint", 144)
     }
     AssignHandle(hProc) => this.h && DllCall("AssignProcessToJobObject", "ptr", this.h, "ptr", hProc)
     AssignPid(pid) {
-        hp := DllCall("OpenProcess", "uint", 0x0101, "int", 0, "uint", pid, "ptr")    ; SET_QUOTA | TERMINATE
+        hp := DllCall("OpenProcess", "uint", 0x0101, "int", 0, "uint", pid, "ptr")
         if !hp
             return false
         ok := this.AssignHandle(hp)
@@ -32,7 +29,7 @@ class Job {
         return ok
     }
     Contains(pid) {
-        hp := DllCall("OpenProcess", "uint", 0x1000, "int", 0, "uint", pid, "ptr")    ; QUERY_LIMITED_INFORMATION
+        hp := DllCall("OpenProcess", "uint", 0x1000, "int", 0, "uint", pid, "ptr")
         if !hp
             return false
         r := 0
@@ -43,10 +40,10 @@ class Job {
     ActiveCount() {
         if !this.h
             return 0
-        buf := Buffer(48, 0)                                      ; JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        buf := Buffer(48, 0)
         if !DllCall("QueryInformationJobObject", "ptr", this.h, "int", 1, "ptr", buf, "uint", 48, "ptr", 0)
             return 0
-        return NumGet(buf, 40, "uint")                            ; ActiveProcesses
+        return NumGet(buf, 40, "uint")
     }
     Terminate() {
         if this.h
@@ -61,34 +58,46 @@ class Job {
 }
 
 class Proc {
-    ; Starts a process with no console window. Optional: working dir, stdout/stderr -> file, job.
-    ; With a job, the process starts suspended and joins the job before running a single instruction.
-    static Spawn(cmdLine, dir := "", stdoutFile := "", job := "") {
-        si := Buffer(104, 0)                                      ; STARTUPINFOW (x64)
+    ; Hidden launch. Optional: working dir, stdout/stderr -> file, job (start suspended, join, resume),
+    ; withStdin -> returns .StdIn (write end of a pipe feeding the child's stdin; close it = EOF).
+    static Spawn(cmdLine, dir := "", stdoutFile := "", job := "", withStdin := false) {
+        si := Buffer(104, 0)
         NumPut("uint", 104, si, 0)
-        inherit := 0, hOut := 0, hNul := 0
-        if (stdoutFile != "") {
-            sa := Buffer(24, 0)                                   ; SECURITY_ATTRIBUTES, bInheritHandle = TRUE
-            NumPut("uint", 24, sa, 0), NumPut("int", 1, sa, 16)
-            hOut := DllCall("CreateFileW", "wstr", stdoutFile, "uint", 0x40000000, "uint", 3, "ptr", sa, "uint", 2, "uint", 0x80, "ptr", 0, "ptr")
-            hNul := DllCall("CreateFileW", "wstr", "NUL", "uint", 0x80000000, "uint", 3, "ptr", sa, "uint", 3, "uint", 0, "ptr", 0, "ptr")
-            if (hOut != -1 && hNul != -1) {
-                NumPut("uint", 0x100, si, 60)                     ; STARTF_USESTDHANDLES
-                NumPut("ptr", hNul, si, 80), NumPut("ptr", hOut, si, 88), NumPut("ptr", hOut, si, 96)
+        sa := Buffer(24, 0)
+        NumPut("uint", 24, sa, 0), NumPut("int", 1, sa, 16)        ; inheritable handles
+        inherit := 0, hOut := 0, hIn := 0, hInWrite := 0
+        if (stdoutFile != "" || withStdin) {
+            hOut := DllCall("CreateFileW", "wstr", stdoutFile != "" ? stdoutFile : "NUL", "uint", 0x40000000
+                , "uint", 3, "ptr", sa, "uint", stdoutFile != "" ? 2 : 3, "uint", 0x80, "ptr", 0, "ptr")
+            if withStdin {
+                r := 0, w := 0
+                if DllCall("CreatePipe", "ptr*", &r, "ptr*", &w, "ptr", sa, "uint", 65536) {
+                    DllCall("SetHandleInformation", "ptr", w, "uint", 1, "uint", 0)   ; our end: not inherited
+                    hIn := r, hInWrite := w
+                }
+            } else {
+                hIn := DllCall("CreateFileW", "wstr", "NUL", "uint", 0x80000000, "uint", 3, "ptr", sa, "uint", 3
+                    , "uint", 0, "ptr", 0, "ptr")
+            }
+            if (hOut && hOut != -1 && hIn && hIn != -1) {
+                NumPut("uint", 0x100, si, 60)                       ; STARTF_USESTDHANDLES
+                NumPut("ptr", hIn, si, 80), NumPut("ptr", hOut, si, 88), NumPut("ptr", hOut, si, 96)
                 inherit := 1
             }
         }
         pi := Buffer(24, 0)
         cl := Buffer(StrPut(cmdLine, "UTF-16") * 2, 0)
         StrPut(cmdLine, cl, "UTF-16")
-        flags := 0x08000000 | (IsObject(job) ? 0x4 : 0)           ; CREATE_NO_WINDOW [| CREATE_SUSPENDED]
+        flags := 0x08000000 | (IsObject(job) ? 0x4 : 0)             ; CREATE_NO_WINDOW [| CREATE_SUSPENDED]
         ok := DllCall("CreateProcessW", "ptr", 0, "ptr", cl, "ptr", 0, "ptr", 0, "int", inherit
             , "uint", flags, "ptr", 0, "ptr", (dir = "" ? 0 : StrPtr(dir)), "ptr", si, "ptr", pi)
         err := A_LastError
-        for h in [hOut, hNul]
+        for h in [hOut, hIn]
             if (h && h != -1)
                 DllCall("CloseHandle", "ptr", h)
         if !ok {
+            if hInWrite
+                DllCall("CloseHandle", "ptr", hInWrite)
             Logger.Warn("CreateProcess failed (" err "): " cmdLine)
             return ""
         }
@@ -99,10 +108,9 @@ class Proc {
             DllCall("ResumeThread", "ptr", hThread)
         }
         DllCall("CloseHandle", "ptr", hThread)
-        return {Pid: pid, Handle: hProc}
+        return {Pid: pid, Handle: hProc, StdIn: hInWrite}
     }
 
-    ; Waits without freezing the script (mouse fence / hotkeys keep working).
     static Wait(hProc, timeoutMs) {
         deadline := A_TickCount + timeoutMs
         loop {
@@ -114,7 +122,6 @@ class Proc {
         }
     }
 
-    ; Runs a console command, returns its output. On timeout the process itself is killed (no orphans).
     static Capture(cmdLine, timeoutMs := 15000) {
         tmp := A_Temp "\gtvhost_" A_TickCount "_" Random(1000, 9999) ".txt"
         p := this.Spawn(cmdLine, "", tmp)
@@ -131,7 +138,6 @@ class Proc {
         return Trim(out, " `t`r`n")
     }
 
-    ; Runs without capturing (no inherited handles - safe for commands that spawn daemons).
     static RunWait(cmdLine, timeoutMs := 15000) {
         p := this.Spawn(cmdLine)
         if !p
@@ -148,7 +154,6 @@ class Proc {
         return code
     }
 
-    ; All processes -> Array of {Pid, Ppid, Name, Cmd}
     static Snapshot() {
         out := []
         try {
@@ -194,7 +199,6 @@ class Proc {
         return false
     }
 
-    ; Kill deepest first
     static Kill(pids) {
         i := pids.Length
         while (i >= 1) {

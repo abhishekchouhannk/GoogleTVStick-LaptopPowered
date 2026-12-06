@@ -1,10 +1,7 @@
-; lib\Remote.ahk - Chromecast Voice Remote (Bluetooth HID) -> Google TV, while Windows keeps its focus.
-;
-;  * Raw Input (INPUTSINK) says WHICH device produced each key, even in the background.
-;  * Remote presses go straight into the VM's virtual keyboard via the emulator console.
-;  * Remote keys that Windows itself would act on (Back/Home/Search, volume, media) are held by a
-;    keyboard hook, matched against Raw Input evidence, then swallowed (remote) or re-sent unchanged
-;    (your keyboard). D-pad/Select/Power usages aren't translated by Windows, so they never leak.
+; lib\Remote.ahk - Chromecast Voice Remote -> Google TV while Windows keeps its focus.
+;  * Raw Input tells us which device sent each key (also blocks remote keys Windows would act on).
+;  * Key delivery: the Python bridge (persistent adb shell) when it runs; one-shot adb as fallback.
+;  * Collections the bridge reads itself are NOT dispatched here (no double presses).
 class Remote {
     static Enabled := true
     static Connected := false
@@ -14,7 +11,7 @@ class Remote {
     static Actions := Map()
     static ActionOrder := []
     static TokenMap := Map()
-    static HookKeys := Map()            ; vk -> {Name, BlockOnly}
+    static HookKeys := Map()
     static _devs := Map()
     static _hid := Map()
     static _state := Map()
@@ -28,7 +25,17 @@ class Remote {
     static _hotIf := ""
     static _resolveFn := ""
 
-    ; Consumer usages Windows converts into virtual keys (and would therefore act on)
+    ; Fallback (no bridge): Linux KEY_* targets -> Android KEYCODE_* for `adb shell input keyevent`
+    static KeyCodes := Map(
+        "KEY_UP", "KEYCODE_DPAD_UP", "KEY_DOWN", "KEYCODE_DPAD_DOWN",
+        "KEY_LEFT", "KEYCODE_DPAD_LEFT", "KEY_RIGHT", "KEYCODE_DPAD_RIGHT",
+        "KEY_ENTER", "KEYCODE_DPAD_CENTER", "KEY_BACK", "KEYCODE_BACK",
+        "KEY_HOME", "KEYCODE_HOME", "KEY_HOMEPAGE", "KEYCODE_HOME",
+        "KEY_PLAYPAUSE", "KEYCODE_MEDIA_PLAY_PAUSE", "KEY_VOLUMEUP", "KEYCODE_VOLUME_UP",
+        "KEY_VOLUMEDOWN", "KEYCODE_VOLUME_DOWN", "KEY_MUTE", "KEYCODE_VOLUME_MUTE",
+        "KEY_MENU", "KEYCODE_MENU", "KEY_SEARCH", "KEYCODE_SEARCH"
+    )
+
     static Synth := Map(
         "hid:0c:00e2", 0xAD, "hid:0c:00e9", 0xAF, "hid:0c:00ea", 0xAE,
         "hid:0c:00cd", 0xB3, "hid:0c:00b5", 0xB0, "hid:0c:00b6", 0xB1, "hid:0c:00b7", 0xB2,
@@ -41,8 +48,8 @@ class Remote {
         this._resolveFn := ObjBindMethod(this, "_ResolveQueue")
         this.Enabled := Config.Bool("Remote", "Enabled", true)
         this.LoadMap()
-        OnMessage(0x00FF, ObjBindMethod(this, "_OnInput"), 20)          ; WM_INPUT
-        OnMessage(0x00FE, ObjBindMethod(this, "_OnDeviceChange"), 5)    ; WM_INPUT_DEVICE_CHANGE
+        OnMessage(0x00FF, ObjBindMethod(this, "_OnInput"), 20)
+        OnMessage(0x00FE, ObjBindMethod(this, "_OnDeviceChange"), 5)
         if this.Enabled
             this._Register(true)
         this.RefreshConnected()
@@ -54,6 +61,10 @@ class Remote {
         this.ReleaseAll()
         this._Register(this.Enabled)
         this.LoadMap()
+        if this.Enabled
+            Bridge.Start()
+        else
+            Bridge.Stop()
         Logger.Info("Remote input " (on ? "enabled" : "disabled"))
     }
 
@@ -108,6 +119,7 @@ class Remote {
         this._WriteAction(a)
         Logger.Info("Remote: " token " -> " action)
         this.LoadMap()
+        Bridge.Send("reload")
     }
 
     static LearnDevice(path) {
@@ -118,6 +130,7 @@ class Remote {
         Config.Set("Remote", "DeviceId", m[0])
         this._devs := Map(), this._hid := Map()
         this.RefreshConnected()
+        Bridge.Send("reload")
         Logger.Info("Remote device learned: " m[0])
         return true
     }
@@ -132,21 +145,21 @@ class Remote {
             TrayTip("Google TV isn't running.", "Google TV Host", "Icon!")
             return
         }
-        if (SubStr(t, 1, 4) = "adb:")
-            return Emulator.Shell(SubStr(t, 5), 10000)
-        if !EmuConsole.Tap(t)
-            TrayTip("Emulator console not reachable - key not sent.", "Google TV Host", "Icon!")
+        if (SubStr(t, 1, 4) = "adb:") {
+            cmd := SubStr(t, 5)
+            SetTimer(() => Emulator.Shell(cmd, 10000), -1)
+            return
+        }
+        if (Bridge.Running && Bridge.Send("tap " t))
+            return
+        kc := this._KeyCode(t)
+        SetTimer(() => Emulator.Shell("input keyevent " kc, 10000), -1)
     }
 
     static ReleaseAll() {
-        for name, st in this._state {
-            if (st && this.Actions.Has(name) && EmuConsole.Connected) {
-                t := this.Actions[name].Target
-                if (t != "" && !InStr("@", SubStr(t, 1, 1)) && SubStr(t, 1, 4) != "adb:")
-                    EmuConsole.Key(t, false)
-            }
-        }
         this._state := Map(), this._hid := Map(), this._recDown := Map(), this._queue := []
+        if Bridge.Running
+            Bridge.Send("releaseall")
     }
 
     static RefreshConnected(*) {
@@ -166,16 +179,18 @@ class Remote {
             }
         }
         if (was != this.Connected)
-            Logger.Info("Remote " (this.Connected ? "connected: " this.RemoteName : "disconnected"))
+            Logger.Info("Remote " (this.Connected ? "present: " this.RemoteName : "not present"))
         if this.InspectorOpen
             RemoteInspector.UpdateInfo()
     }
 
     static Status() {
         s := "Remote input: " (this.Enabled ? "enabled" : "DISABLED")
-        s .= "`nRemote device: " (this.Connected ? "connected - " this.RemoteName : "not connected (press a button to wake it)")
+            . "   |   HID device: " (this.Connected ? "present - " this.RemoteName : "not present")
         s .= "`nMatching: DeviceMatch='" Config.Get("Remote", "DeviceMatch", "Chromecast") "'   DeviceId='" Config.Get("Remote", "DeviceId", "") "'"
-        s .= "`nEmulator console: " (EmuConsole.Connected ? "connected" : "not connected") "   |   TV volume mode: " Config.Get("Remote", "VolumeMode", "endpoint")
+        s .= "`nPython bridge: " (Bridge.Running ? "running (pid " Bridge.Pid ")" : (Bridge.Enabled ? "NOT running" : "disabled"))
+            . "   |   BLE link: " Bridge.LinkState (Bridge.Battery != "" ? "   |   battery " Bridge.Battery " %" : "")
+            . "   |   collections read by bridge: " Bridge.OwnedPaths.Count
         names := ""
         for vk, hk in this.HookKeys
             names .= (names = "" ? "" : ", ") hk.Name (hk.BlockOnly ? "*" : "")
@@ -183,14 +198,28 @@ class Remote {
         return s
     }
 
+    ; ---------------- bridge callbacks ----------------
+    static NoteBridge(token, down, action, target, product, path) {
+        if !down
+            return
+        ev := {Time: FormatTime(, "HH:mm:ss") "." A_MSec, Device: (product != "" ? product : "remote") " (bridge)"
+            , Remote: true, Source: "BRIDGE", Token: token, Details: "HID report read by the Python bridge"
+            , Mapped: (action != "" ? action " -> " target : "(not mapped)"), Path: path}
+        this.LastRemote := ev
+        if this.InspectorOpen
+            RemoteInspector.Add(ev)
+    }
+
+    static BridgeSpecial(what) => this._Special(what)
+
     ; ---------------- raw input ----------------
     static _Register(on) {
-        usages := [[0x01, 0x06], [0x0C, 0x01], [0x01, 0x80]]        ; keyboard, consumer control, system control
+        usages := [[0x01, 0x06], [0x0C, 0x01], [0x01, 0x80]]
         buf := Buffer(16 * usages.Length, 0)
         for i, u in usages {
             o := (i - 1) * 16
             NumPut("ushort", u[1], buf, o), NumPut("ushort", u[2], buf, o + 2)
-            NumPut("uint", on ? 0x2100 : 0x1, buf, o + 4)           ; INPUTSINK|DEVNOTIFY  or  REMOVE
+            NumPut("uint", on ? 0x2100 : 0x1, buf, o + 4)
             NumPut("ptr", on ? A_ScriptHwnd : 0, buf, o + 8)
         }
         ok := DllCall("RegisterRawInputDevices", "ptr", buf, "uint", usages.Length, "uint", 16)
@@ -221,7 +250,7 @@ class Remote {
             return
         up := (fl & 1) ? 1 : 0
         sc := mk | ((fl & 2) ? 0x100 : 0)
-        if (dev.Handle && this.HookKeys.Has(vk)) {           ; hDevice 0 = injected/software input: no evidence
+        if (dev.Handle && this.HookKeys.Has(vk)) {
             this._AddEvidence(vk, up, dev.IsRemote, sc)
             if this._queue.Length
                 this._ResolveQueue()
@@ -231,7 +260,7 @@ class Remote {
         kn := GetKeyName(Format("vk{:X}", vk))
         token := "kb:" (kn != "" ? kn : Format("vk{:02X}", vk))
         this._Note(dev, token, Format("keystroke  VK 0x{:02X}  SC 0x{:03X}", vk, sc), up)
-        if dev.IsRemote
+        if dev.IsRemote                                       ; keyboard collection: bridge can't open it
             this._Dispatch(token, !up)
     }
 
@@ -248,7 +277,7 @@ class Remote {
         list := Buffer(4 * n, 0)
         st := DllCall("hid\HidP_GetUsagesEx", "int", 0, "ushort", 0, "ptr", list, "uint*", &len
             , "ptr", dev.Preparsed, "ptr", rep, "uint", sz, "uint")
-        if (st != 0x00110000)                                   ; not a button report for this collection
+        if (st != 0x00110000)
             return
         key := dev.Handle "|" (dev.UsesIds ? NumGet(rep, 0, "uchar") : 0)
         now := Map()
@@ -270,15 +299,15 @@ class Remote {
 
     static _HidEdge(dev, token, down) {
         lt := StrLower(token)
-        if (dev.IsRemote && this.Synth.Has(lt)) {               ; Windows will also emit this as a keystroke
+        if (dev.IsRemote && this.Synth.Has(lt)) {
             this._AddEvidence(this.Synth[lt], down ? 0 : 1, true, 0)
             if this._queue.Length
                 this._ResolveQueue()
         }
         if !(dev.IsRemote || this.InspectorOpen)
             return
-        this._Note(dev, token, "HID usage " (down ? "press" : "release"), !down)
-        if dev.IsRemote
+        this._Note(dev, token, "HID usage " (down ? "press" : "release") " (Raw Input)", !down)
+        if (dev.IsRemote && !Bridge.Owns(dev.Path))            ; the bridge delivers its own collections
             this._Dispatch(token, down)
     }
 
@@ -298,7 +327,7 @@ class Remote {
     static _Action(name, down) {
         was := (this._state.Has(name) && this._state[name]) ? 1 : 0
         if (down = was)
-            return                                             ; auto-repeat, or same press seen on two paths
+            return
         this._state[name] := down
         t := this.Actions[name].Target
         if (t = "" || t = "@None")
@@ -317,8 +346,17 @@ class Remote {
             }
             return
         }
-        if (!EmuConsole.Key(t, down) && down)
-            Logger.Warn("Remote: '" name "' not delivered - emulator console unavailable")
+        if (Bridge.Running && Bridge.Key(t, down))              ; fast path: persistent adb shell, repeat/long-press
+            return
+        if down {                                              ; fallback: one-shot adb (your debug patch)
+            kc := this._KeyCode(t)
+            SetTimer(() => Emulator.Shell("input keyevent " kc, 10000), -1)
+        }
+    }
+
+    static _KeyCode(t) {
+        u := StrUpper(t)
+        return this.KeyCodes.Has(u) ? this.KeyCodes[u] : t
     }
 
     static _Special(what) {
@@ -348,7 +386,7 @@ class Remote {
 
     ; ---------------- block / verify / re-inject ----------------
     static _BuildHooks() {
-        if IsObject(this._hotIf) {                             ; drop the previous set
+        if IsObject(this._hotIf) {
             HotIf(this._hotIf)
             for vk in this.HookKeys {
                 k := Format("*vk{:02X}", vk)
@@ -398,7 +436,6 @@ class Remote {
         this._ResolveQueue()
     }
 
-    ; Never sleeps: resolved by Raw Input arrival or by a short timer (keeps keys in order).
     static _ResolveQueue(*) {
         Critical
         while this._queue.Length {
@@ -410,10 +447,10 @@ class Remote {
             }
             this._queue.RemoveAt(1)
             if (IsObject(ev) && ev.remote)
-                continue                                       ; from the remote: already sent to the TV
+                continue
             hk := this.HookKeys.Has(q.vk) ? this.HookKeys[q.vk] : ""
             if (!IsObject(ev) && IsObject(hk) && hk.BlockOnly)
-                continue                                       ; unidentified remote-only key: keep out of Windows
+                continue
             sc := (IsObject(ev) && ev.sc) ? ev.sc : GetKeySC(Format("vk{:X}", q.vk))
             SendInput(Format("{Blind}{vk{:02X}sc{:03X} {}}", q.vk, sc, q.up ? "up" : "down"))
         }
@@ -426,7 +463,7 @@ class Remote {
             this._evidence.RemoveAt(1)
         for e in this._evidence
             if (!e.used && e.vk = vk && e.up = up && e.remote = remote && now - e.t < 60)
-                return                                         ; same press reported by HID + keyboard paths
+                return
         this._evidence.Push({vk: vk, up: up, remote: remote ? 1 : 0, sc: sc, t: now, used: false})
     }
 
@@ -505,14 +542,14 @@ class Remote {
         caps := Buffer(64, 0)
         if (DllCall("hid\HidP_GetCaps", "ptr", pp, "ptr", caps, "uint") != 0x00110000)
             return false
-        n := NumGet(caps, 46, "ushort")                        ; NumberInputButtonCaps
+        n := NumGet(caps, 46, "ushort")
         if !n
             return false
         bc := Buffer(72 * n, 0)
         if (DllCall("hid\HidP_GetButtonCaps", "int", 0, "ptr", bc, "ushort*", &n, "ptr", pp, "uint") != 0x00110000)
             return false
         Loop n
-            if NumGet(bc, (A_Index - 1) * 72 + 2, "uchar")     ; ReportID
+            if NumGet(bc, (A_Index - 1) * 72 + 2, "uchar")
                 return true
         return false
     }
@@ -525,12 +562,12 @@ class Remote {
             return
         }
         if this._recDown.Has(k)
-            return                                             ; auto-repeat
+            return
         this._recDown[k] := true
         lt := StrLower(token)
         mapped := this.TokenMap.Has(lt) ? this.TokenMap[lt] " -> " this.Actions[this.TokenMap[lt]].Target : "(not mapped)"
         ev := {Time: FormatTime(, "HH:mm:ss") "." A_MSec, Device: dev.Label, Remote: dev.IsRemote
-            , Token: token, Details: details, Mapped: mapped, Path: dev.Path}
+            , Source: dev.IsRemote ? "REMOTE" : "other", Token: token, Details: details, Mapped: mapped, Path: dev.Path}
         if dev.IsRemote
             this.LastRemote := ev
         if this.InspectorOpen
