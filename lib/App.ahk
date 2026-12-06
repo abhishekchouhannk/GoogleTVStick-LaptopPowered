@@ -21,19 +21,19 @@ class App {
         this._InitTray()
         this._InitHotkeys()
         Remote.Init()
+        Bridge.Init()                                                  ; [bridge]
         OnExit(ObjBindMethod(this, "_OnScriptExit"))
         OnMessage(0x007E, ObjBindMethod(this, "_OnDisplayChange"))
         SetTimer(ObjBindMethod(this, "RefreshTray"), 1500)
         this.RefreshTray()
         Logger.Info("Mode: " this.Mode)
         if (this.Mode = "monitor")
-            SetTimer(() => App.Request("cleanup"), -300)      ; leftovers from an earlier run
+            SetTimer(() => App.Request("cleanup"), -300)
     }
 
     static IsBusy() => this._busy
 
     ; ================= operation queue =================
-    ; One lifecycle operation at a time. The latest request wins; stop/restart/exit/mode abort a boot in progress.
     static Request(op, *) {
         op := StrLower(op)
         if this._busy {
@@ -128,7 +128,7 @@ class App {
             }
         }
         if cancelled()
-            return                                            ; the queued operation cleans up whatever started
+            return
         if !hwnd
             return this._Fail("Google TV could not start (" attempts " attempts). See logs\emulator.log.")
         Emulator.Attach(hwnd)
@@ -167,7 +167,7 @@ class App {
             Emulator._Cleanup()
         }
         if (this.Mode = "tv" && !lost && IsObject(Emulator.Mon)) {
-            Loader.Backdrop(Emulator.Mon)                     ; black TV = "stick switched off"
+            Loader.Backdrop(Emulator.Mon)
             Loader.RaiseAbove()
             Isolation.KeepAwake(false)
         } else {
@@ -242,6 +242,10 @@ class App {
         MsgBox(txt, "Google TV Host - audio", "0x40000")
     }
 
+    static ShowBridgeStatus(*) {                                       ; [bridge]
+        MsgBox(Remote.Status() "`n`nBridge log: " Bridge.LogFile, "Google TV Host - remote bridge", "0x40000")
+    }
+
     static ShowLastRemoteKey(*) {
         ev := Remote.LastRemote
         if !IsObject(ev)
@@ -276,7 +280,6 @@ class App {
         if Config.Bool("Isolation", "FocusTvOnStart", false)
             Isolation.ToggleFocus()
         SetTimer(() => Emulator.VerifyFill(), -1500)
-        SetTimer(() => EmuConsole.Warm(), -600)              ; first remote press is instant
         AudioRouting.Tick()
         this.RefreshTray()
         Logger.Info("Google TV is up")
@@ -314,6 +317,7 @@ class App {
     static _OnScriptExit(reason, code) {
         keep := (reason = "Reload" || reason = "Single")
         ++this._gen
+        try Bridge.Stop()                                              ; [bridge] always; the next instance starts its own
         if keep {
             Emulator.DetachForReload()
             Logger.Info("Host " reason ": leaving Google TV running for the new instance")
@@ -339,7 +343,7 @@ class App {
         if !keep {
             if Config.Bool("Cleanup", "KillAdbServerOnExit", true)
                 try Sdk.AdbKillServer()
-            Emulator.CloseJob()                                ; anything still in the job dies here
+            Emulator.CloseJob()
             Logger.Info("Host exited cleanly")
         }
         return 0
@@ -349,7 +353,6 @@ class App {
         SetTimer(this._dispFn, -500)
     }
 
-    ; TV unplugged / Win+P -> stop (never let Google TV fall onto the laptop); TV back -> start again.
     static _CheckDisplays() {
         this._BuildDisplayMenu(true)
         if (this.Mode != "tv")
@@ -450,7 +453,10 @@ class App {
         for k in ["Home", "Back", "Select", "Up", "Down"]
             rm.Add("Test on TV: " k, ObjBindMethod(Remote, "Test", k))
         rm.Add()
-        rm.Add("Reconnect emulator console", (*) => EmuConsole.Reconnect())
+        rm.Add("Bridge status...", (*) => App.ShowBridgeStatus())                      ; [bridge]
+        rm.Add("Restart bridge", (*) => Bridge.Restart())                              ; [bridge]
+        rm.Add("Run remote diagnostics (console window)...", (*) => Bridge.RunDiagnostics())   ; [bridge]
+        rm.Add("Open bridge log", (*) => Run('notepad.exe "' Bridge.LogFile '"'))      ; [bridge]
         rm.Add(L["remoteOn"], (*) => Remote.SetEnabled(!Remote.Enabled))
         m.Add("Remote", rm)
         am := Menu()
@@ -506,16 +512,15 @@ class App {
             this._remoteMenu.Check(L["remoteOn"])
         else
             this._remoteMenu.Uncheck(L["remoteOn"])
-        A_IconTip := SubStr("Google TV Host`n" hdr "`nRemote: "
-            . (Remote.Enabled ? (Remote.Connected ? "connected" : "not connected") : "off"), 1, 127)
+        br := !Remote.Enabled ? "off" : (Bridge.Enabled ? (Bridge.IsRunning() ? "bridge ok" : "bridge DOWN") : "rawinput")   ; [bridge]
+        A_IconTip := SubStr("Google TV Host`n" hdr "`nRemote: " br
+            . (Bridge.Status.Has("ble") ? " / link " Bridge.Status["ble"] : ""), 1, 127)
     }
 
     static _InitHotkeys() {
-        ; 1) The single cross-environment key (works from both sides).
         k := Config.Get("Hotkeys", "FocusToggle", "^!t")
         if (k != "")
             this._Bind(k, (*) => Isolation.ToggleFocus())
-        ; 2) Management keys - Windows side only.
         HotIf((*) => !Isolation.TrapKeys())
         binds := Map(
             "StartStop",    ["^!+g", (*) => App.Request("startstop")],

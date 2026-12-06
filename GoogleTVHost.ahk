@@ -16,6 +16,7 @@ Persistent
 #Include %A_ScriptDir%\lib\Emulator.ahk
 #Include %A_ScriptDir%\lib\Isolation.ahk
 #Include %A_ScriptDir%\lib\Remote.ahk
+#Include %A_ScriptDir%\lib\Bridge.ahk
 #Include %A_ScriptDir%\lib\RemoteInspector.ahk
 #Include %A_ScriptDir%\lib\App.ahk
 
